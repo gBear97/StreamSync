@@ -38,6 +38,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   prepare:
     name: Open a draft release
@@ -48,8 +52,13 @@ jobs:
       # Checked here as well as in each build, so a mismatched tag never
       # leaves a stray draft behind.
       - name: Check the tag matches version.py
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag '$TAG' (expected vX.Y.Z, e.g. v1.0.1)."
+            exit 1
+          fi
           FILE=$(python3 -c 'from version import __version__; print(__version__)')
           if [ "$FILE" != "${TAG#v}" ]; then
             echo "Tag $TAG means ${TAG#v}, but version.py says $FILE."
@@ -58,8 +67,9 @@ jobs:
           fi
 
       # The publish job needs it hours from now, after both Macs have been
-      # notarized: say so in seconds instead.
-      - name: Check the release signing key is present
+      # notarized: prove it is both present and matches updater.RELEASE_KEY
+      # in seconds instead.
+      - name: Check the release signing key matches updater.RELEASE_KEY
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
@@ -69,7 +79,10 @@ jobs:
             echo "that exact name. Releases are signed, so it is not optional."
             exit 1
           fi
-          echo "The release signing key is present."
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          echo "0000000000000000000000000000000000000000000000000000000000000000  check.txt" > "$tmp/SHA256SUMS"
+          bash ci/sign_sums.sh "$tmp/SHA256SUMS"
 
       # What the release says is release-notes/<tag>.md, merged with the
       # version bump. The draft used to get GitHub's generated list of
@@ -78,8 +91,9 @@ jobs:
       # which every release needed and nothing enforced. A missing file
       # stops the run here, before anything is built.
       - name: Check the release notes are written
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
           NOTES="release-notes/$TAG.md"
           if [ ! -s "$NOTES" ]; then
             echo "There is no $NOTES (or it is empty) in this commit."
@@ -100,8 +114,8 @@ jobs:
       - name: Create the draft, or reuse one an earlier run left
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
           NOTES="release-notes/$TAG.md"
           # --target pins the tag to this commit; the tag itself is
           # created when the draft is published.
@@ -161,8 +175,14 @@ jobs:
       # update that reports a different version once installed, and go on
       # offering it forever.
       - name: Check the tag matches version.py
+        env:
+          TAG: ${{ inputs.version || github.ref_name }}
+          ARCH: ${{ matrix.arch }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag '$TAG' (expected vX.Y.Z, e.g. v1.0.1)."
+            exit 1
+          fi
           FILE=$(python3 -c 'from version import __version__; print(__version__)')
           if [ "$FILE" != "${TAG#v}" ]; then
             echo "Tag $TAG means ${TAG#v}, but version.py says $FILE."
@@ -171,7 +191,7 @@ jobs:
           fi
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VERSION=$FILE" >> "$GITHUB_ENV"
-          echo "DMG=StreamSync-$FILE-${{ matrix.arch }}-$(git rev-parse --short HEAD).dmg" >> "$GITHUB_ENV"
+          echo "DMG=StreamSync-$FILE-$ARCH-$(git rev-parse --short HEAD).dmg" >> "$GITHUB_ENV"
           echo "Publishing $TAG as StreamSync $FILE"
 
       # Fail in seconds on a missing secret rather than ten minutes later
@@ -211,18 +231,7 @@ jobs:
         run: python3 -m pip install -r requirements.txt -c constraints.txt
 
       - name: Run tests
-        run: |
-          python3 test_audio_capture.py
-          python3 test_players.py
-          python3 test_controller.py
-          python3 test_audio_matcher.py
-          python3 test_fingerprint.py
-          python3 test_relay.py
-          python3 test_relay_tls.py
-          python3 test_session.py
-          python3 test_updater.py
-          python3 test_netcerts.py
-          python3 test_diagnostics.py
+        run: PYTHON=python3 bash ci/run_tests.sh
 
       - name: Build StreamSync.app
         run: sh build_app_mac.sh
@@ -243,20 +252,22 @@ jobs:
           P12: ${{ secrets.MACOS_CERT_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
+          umask 077
+          CERT="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f "$CERT"' EXIT
           KEYCHAIN=$RUNNER_TEMP/signing.keychain-db
           KEYCHAIN_PASSWORD=$(uuidgen)
-          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          echo "$P12" | base64 --decode > "$CERT"
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security set-keychain-settings -lut 21600 "$KEYCHAIN"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" \
+          security import "$CERT" -k "$KEYCHAIN" \
             -P "$P12_PASSWORD" -T /usr/bin/codesign
           # Let codesign use the key without an interactive prompt, which
           # nothing could answer on a runner.
           security set-key-partition-list -S apple-tool:,apple: \
             -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
-          rm -f "$RUNNER_TEMP/cert.p12"
           # Show what actually arrived before judging it. "No Developer ID
           # identity" has two very different causes - a .p12 with no private
           # key, and a .p12 holding the wrong certificate - and only the
@@ -444,9 +455,12 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
-          echo "$NOTARY_P8" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          umask 077
+          KEY="$RUNNER_TEMP/notary-app.p8"
+          trap 'rm -f "$KEY" "$RUNNER_TEMP/notarize.zip"' EXIT
+          echo "$NOTARY_P8" | base64 --decode > "$KEY"
           ditto -c -k --keepParent dist/StreamSync.app "$RUNNER_TEMP/notarize.zip"
-          NOTARY_KEY_FILE="$RUNNER_TEMP/notary.p8" \
+          NOTARY_KEY_FILE="$KEY" \
             ci/notarize.sh "$RUNNER_TEMP/notarize.zip" dist/StreamSync.app
 
       # ci/make_dmg.sh retries hdiutil's intermittent "Resource busy"
@@ -458,14 +472,18 @@ jobs:
       # gets downloaded, so Gatekeeper judges it first.
       - name: Sign, notarize and staple the disk image
         env:
+          NOTARY_P8: ${{ secrets.NOTARY_KEY_P8 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
+          umask 077
+          KEY="$RUNNER_TEMP/notary-dmg.p8"
+          trap 'rm -f "$KEY"' EXIT
+          echo "$NOTARY_P8" | base64 --decode > "$KEY"
           ci/apple_retry.sh codesign --force --timestamp --keychain "$KEYCHAIN" \
             --sign "$IDENTITY" "$DMG"
-          NOTARY_KEY_FILE="$RUNNER_TEMP/notary.p8" \
+          NOTARY_KEY_FILE="$KEY" \
             ci/notarize.sh "$DMG" "$DMG"
-          rm -f "$RUNNER_TEMP/notary.p8"
 
       # What a user's Mac will conclude on first launch, asserted here
       # rather than discovered by them.
@@ -477,13 +495,17 @@ jobs:
       - name: Verify the image mounts and Gatekeeper accepts the app
         run: |
           MNT=$(mktemp -d)
+          cleanup() {
+            hdiutil detach "$MNT" 2>/dev/null || diskutil eject "$MNT" 2>/dev/null || true
+            rmdir "$MNT" 2>/dev/null || true
+          }
+          trap cleanup EXIT
           hdiutil attach "$DMG" -mountpoint "$MNT" -nobrowse -readonly
           test -x "$MNT/StreamSync.app/Contents/MacOS/StreamSync" \
             || { echo "main binary missing or not executable"; exit 1; }
           codesign --verify --strict --deep --verbose=2 "$MNT/StreamSync.app"
           ci/apple_retry.sh xcrun stapler validate "$MNT/StreamSync.app"
           spctl --assess --type execute --verbose=4 "$MNT/StreamSync.app"
-          hdiutil detach "$MNT"
 
       # How much UDP 443 the block turned away, so the log shows whether
       # stapler still tries HTTP/3 there - and, once GitHub's network is
@@ -524,8 +546,8 @@ jobs:
       - name: Fetch the builds from the draft
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern "*.dmg" --pattern "*-windows-x64-*-setup.exe" --dir dist
           # One per platform - never publish half a release.
@@ -557,8 +579,8 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.version || github.ref_name }}
         run: |
-          TAG="${{ inputs.version || github.ref_name }}"
           gh release upload "$TAG" "dist/SHA256SUMS#Checksums (SHA256SUMS) - optional" \
             "dist/SHA256SUMS.sig#Checksums signature (SHA256SUMS.sig) - optional" \
             --repo "$GITHUB_REPOSITORY" --clobber

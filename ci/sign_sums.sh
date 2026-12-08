@@ -36,10 +36,10 @@ trap 'rm -rf "$work"' EXIT
 printf '%s\n' "$RELEASE_SIGNING_KEY" > "$work/key.pem"
 
 openssl pkeyutl -sign -rawin -inkey "$work/key.pem" \
-    -in "$SUMS" -out "$SUMS.sig"
+    -in "$SUMS" -out "$work/sums.sig"
 openssl pkey -in "$work/key.pem" -pubout -outform DER -out "$work/pub.der"
 
-"$PY" - "$work/pub.der" "$SUMS" "$SUMS.sig" <<'EOF'
+"$PY" - "$work/pub.der" "$SUMS" "$work/sums.sig" <<'EOF'
 import sys
 
 import sigcheck
@@ -58,3 +58,5 @@ if not sigcheck.verify(updater.RELEASE_KEY, sums, sig):
     raise SystemExit("The app's own verifier rejects this signature.")
 print(f"{sys.argv[2]} signed; the app's verifier accepts it.")
 EOF
+
+install -m 0644 "$work/sums.sig" "$SUMS.sig"

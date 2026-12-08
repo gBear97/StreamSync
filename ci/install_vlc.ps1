@@ -25,28 +25,35 @@ $Sha256 = 'd711e1e1fe52052748c39080c7dce63f6b7e4c315efedf1774a3f1957b782ff3'
 
 $ErrorActionPreference = 'Stop'
 $url = "https://get.videolan.org/vlc/$Version/win64/vlc-$Version-win64.exe"
-$exe = Join-Path $env:RUNNER_TEMP "vlc-$Version-win64.exe"
+$tmpDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$exe = Join-Path $tmpDir "vlc-$Version-win64.exe"
 $tries = 4
 
-for ($try = 1; ; $try++) {
-    curl.exe --fail --silent --show-error --location --connect-timeout 30 `
-        --max-time 600 --output $exe $url
-    if ($LASTEXITCODE -eq 0) {
-        $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($got -eq $Sha256) { break }
-        Write-Host "Download $try of ${tries}: SHA-256 $got, not the pinned $Sha256."
-    } else {
-        Write-Host "Download $try of ${tries} failed: curl exited $LASTEXITCODE."
+try {
+    for ($try = 1; ; $try++) {
+        curl.exe --fail --silent --show-error --location --connect-timeout 30 `
+            --max-time 600 --output $exe $url
+        if ($LASTEXITCODE -eq 0) {
+            $got = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($got -eq $Sha256) { break }
+            Write-Host "Download $try of ${tries}: SHA-256 $got, not the pinned $Sha256."
+        } else {
+            Write-Host "Download $try of ${tries} failed: curl exited $LASTEXITCODE."
+        }
+        if ($try -ge $tries) {
+            throw "No good copy of VLC $Version from VideoLAN in $tries tries."
+        }
+        Start-Sleep -Seconds (15 * $try)
     }
-    if ($try -ge $tries) {
-        throw "No good copy of VLC $Version from VideoLAN in $tries tries."
-    }
-    Start-Sleep -Seconds (15 * $try)
-}
-Write-Host "Downloaded vlc-$Version-win64.exe, and its SHA-256 matches."
+    Write-Host "Downloaded vlc-$Version-win64.exe, and its SHA-256 matches."
 
-$p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
-if ($p.ExitCode -ne 0) { throw "VLC's installer exited $($p.ExitCode)." }
+    $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "VLC's installer exited $($p.ExitCode)." }
+} finally {
+    if (Test-Path $exe) {
+        Remove-Item $exe -Force -ErrorAction SilentlyContinue
+    }
+}
 
 # The app's own test for a usable VLC, then the library python-vlc loads.
 @"

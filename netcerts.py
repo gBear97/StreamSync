@@ -39,7 +39,6 @@ import os
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -82,7 +81,7 @@ def _load_certifi(ctx):
 
 
 def _load_keychain(ctx):
-    """Load the macOS trust roots by exporting them to a temporary PEM.
+    """Load the macOS trust roots directly from the system keychains.
 
     A no-op anywhere the keychains do not exist, which is what makes the
     callers below free of platform tests.
@@ -102,21 +101,11 @@ def _load_keychain(ctx):
     if not chunks:
         return False
 
-    fd, path = tempfile.mkstemp(prefix="streamsync-ca-", suffix=".pem")
     try:
-        with os.fdopen(fd, "w") as f:
-            f.write("\n".join(chunks))
-        # OpenSSL reads a cafile eagerly, so the file is not needed after
-        # this returns and is removed rather than left in /tmp.
-        ctx.load_verify_locations(cafile=path)
+        ctx.load_verify_locations(cadata="\n".join(chunks))
         return True
     except Exception:
         return False
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
 
 
 def _build():
@@ -150,23 +139,65 @@ def context():
         return _ctx
 
 
-def _widen():
-    """Add the remaining root sources to the shared context, once.
+def _is_cert_error(e):
+    """True only for certificate-verification failures, not other TLS errors."""
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
+    return isinstance(reason, ssl.SSLCertVerificationError)
+
+
+def _copy_certs(src, dst):
+    """Copy already-loaded CA roots from `src` into `dst` without mutating `src`."""
+    try:
+        pems = [ssl.DER_cert_to_PEM_cert(der)
+                for der in src.get_ca_certs(binary_form=True)]
+    except Exception:
+        return
+    if pems:
+        try:
+            dst.load_verify_locations(cadata="\n".join(pems))
+        except Exception:
+            pass
+
+
+def _widen(failed_ctx=None):
+    """Build and swap in a widened shared context with remaining root sources.
 
     Only reached after a verification failure, because exporting the
     keychain costs a subprocess and is pointless when the roots we have
-    already work. Returns whether it actually found anything new.
+    already work. Returns whether the shared context now carries roots
+    that `failed_ctx` did not, so concurrent threads failing against the
+    old context retry against the new one without mutating an in-use
+    SSLContext in place.
     """
-    global _widened
-    ctx = context()  # outside the lock: context() takes it too
+    global _ctx, _widened
     with _lock:
+        if _ctx is None:
+            _ctx = _build()
         if _widened:
-            return False
+            return failed_ctx is not None and _ctx is not failed_ctx
         _widened = True
-        before = _ca_count(ctx)
-        _load_certifi(ctx)
-        _load_keychain(ctx)
-        return _ca_count(ctx) > before
+        base = _ctx
+        before = _ca_count(base)
+        wide = ssl.create_default_context()
+        _copy_certs(base, wide)
+        _load_certifi(wide)
+        _load_keychain(wide)
+        if _ca_count(wide) > before:
+            _ctx = wide
+            return True
+        return False
+
+
+_DEFAULT_WIDEN = _widen
+
+
+def _try_widen(failed_ctx):
+    if _widen is _DEFAULT_WIDEN:
+        return _widen(failed_ctx)
+    try:
+        return _widen(failed_ctx)
+    except TypeError:
+        return _widen()
 
 
 def urlopen(req, timeout=30):
@@ -174,14 +205,8 @@ def urlopen(req, timeout=30):
 
     Every request here is a GET, so the retry is safe to repeat.
     """
-    try:
-        return urllib.request.urlopen(req, timeout=timeout, context=context())
-    except (urllib.error.URLError, ssl.SSLError) as e:
-        if not isinstance(getattr(e, "reason", e), ssl.SSLError):
-            raise
-        if not _widen():
-            raise
-        return urllib.request.urlopen(req, timeout=timeout, context=context())
+    return verified(
+        lambda ctx: urllib.request.urlopen(req, timeout=timeout, context=ctx))
 
 
 def verified(open_with):
@@ -193,10 +218,11 @@ def verified(open_with):
     open_with must be safe to repeat. Opening a websocket is: nothing has
     been sent when the handshake fails.
     """
+    ctx = context()
     try:
-        return open_with(context())
-    except ssl.SSLError:
-        if not _widen():
+        return open_with(ctx)
+    except (urllib.error.URLError, ssl.SSLError) as e:
+        if not _is_cert_error(e) or not _try_widen(ctx):
             raise
         return open_with(context())
 

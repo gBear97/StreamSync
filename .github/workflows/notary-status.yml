@@ -16,6 +16,8 @@ on:
         required: false
         default: ""
 
+permissions: {}
+
 jobs:
   history:
     runs-on: macos-latest
@@ -47,14 +49,16 @@ jobs:
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
           EXTRA_ID: ${{ inputs.submission_id }}
         run: |
+          umask 077
           KEY="$RUNNER_TEMP/notary.p8"
+          trap 'rm -f "$KEY"' EXIT
           echo "$NOTARY_P8" | base64 --decode > "$KEY"
-          AUTH="--key $KEY --key-id $NOTARY_KEY_ID --issuer $NOTARY_ISSUER_ID"
+          AUTH=(--key "$KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID")
 
           echo "=== Submissions Apple has on record for this account ==="
           # JSON rather than the table, so the statuses can be acted on
           # below instead of only read.
-          xcrun notarytool history $AUTH --output-format json \
+          xcrun notarytool history "${AUTH[@]}" --output-format json \
             > "$RUNNER_TEMP/history.json" 2> "$RUNNER_TEMP/history.err" || true
 
           if [ ! -s "$RUNNER_TEMP/history.json" ]; then
@@ -83,8 +87,8 @@ jobs:
           # are what get fetched.
           unresolved = [r["id"] for r in rows
                         if r.get("id") and r.get("status") != "Accepted"]
-          with open(sys.argv[2], "w") as f:
-              f.write("\n".join(unresolved))
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              f.write("".join(f"{i}\n" for i in unresolved))
 
           accepted = sum(1 for r in rows if r.get("status") == "Accepted")
           print("")
@@ -97,12 +101,12 @@ jobs:
             printf '%s\n' "$EXTRA_ID" >> "$RUNNER_TEMP/ids.txt"
           fi
 
-          while IFS= read -r id; do
+          while IFS= read -r id || [ -n "$id" ]; do
             [ -n "$id" ] || continue
             echo ""
             echo "=== $id ==="
-            xcrun notarytool info "$id" $AUTH || true
+            xcrun notarytool info "$id" "${AUTH[@]}" || true
             echo "--- log ---"
-            xcrun notarytool log "$id" $AUTH \
+            xcrun notarytool log "$id" "${AUTH[@]}" \
               || echo "(no log: Apple produced none, or is still processing)"
           done < "$RUNNER_TEMP/ids.txt"

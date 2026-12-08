@@ -49,15 +49,17 @@ except Exception:
     print("")' "$1" 2>/dev/null
 }
 
-# No 2>&1: apple_retry.sh already folds notarytool's stderr into what it
-# prints, and keeps its own notes on stderr, out of the JSON. If Apple got
-# an upload whose answer was then lost, the next try submits it again; the
-# spare submission stays on Apple's side and does no harm.
+# apple_retry.sh keeps stdout and stderr separate on the final attempt
+# and sends retried tries and its own notes to stderr, so $out holds only
+# notarytool's JSON. If Apple got an upload whose answer was then lost,
+# the next try submits it again; the spare submission stays on Apple's
+# side and does no harm.
 out=$("$RETRY" xcrun notarytool submit "$SUBMIT_PATH" "${AUTH[@]}" \
         --output-format json)
+submit_rc=$?
 ID=$(printf '%s' "$out" | field id)
-if [ -z "$ID" ]; then
-    echo "Could not submit $(basename "$SUBMIT_PATH"). notarytool said:"
+if [ "$submit_rc" -ne 0 ] || [ -z "$ID" ]; then
+    echo "Could not submit $(basename "$SUBMIT_PATH") (exit $submit_rc). notarytool said:"
     printf '%s\n' "$out"
     exit 1
 fi

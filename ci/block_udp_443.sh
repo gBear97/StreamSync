@@ -3,7 +3,7 @@
 # Refuse outgoing UDP to port 443 for the rest of this job, so stapler
 # reaches Apple over TCP.
 #
-#   ci/block_udp_443.sh            load the block and check that pf took it
+#   ci/block_udp_443.sh            load the block (requires GITHUB_ACTIONS=true or --force)
 #   ci/block_udp_443.sh --report   print how much it has turned away
 #
 # Since about 2026-10-12, GitHub's macos-15-intel runners have dropped
@@ -30,6 +30,12 @@ set -euo pipefail
 if [ "${1:-}" = "--report" ]; then
     sudo pfctl -v -s rules
     exit 0
+fi
+
+if [ "${GITHUB_ACTIONS:-}" != "true" ] && [ "${1:-}" != "--force" ]; then
+    echo "Refusing to replace the host pf ruleset outside GitHub Actions." >&2
+    echo "Pass --force to apply this rule on a non-CI Mac." >&2
+    exit 1
 fi
 
 echo "block return out quick proto udp from any to any port 443" | sudo pfctl -f -

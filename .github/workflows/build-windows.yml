@@ -39,13 +39,22 @@ on:
       - installer/**
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-windows-${{ inputs.version || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   windows:
     name: Build (windows-x64)
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.checkout_ref.outputs.tag }}
+      version: ${{ steps.checkout_ref.outputs.version }}
+      setup: ${{ steps.checkout_ref.outputs.setup }}
+      artifact: ${{ steps.checkout_ref.outputs.artifact }}
     defaults:
       run:
         shell: bash
@@ -66,6 +75,7 @@ jobs:
       # are build tooling, not part of the app, so they come from this
       # workflow's own commit - only where the tag has none of its own.
       - name: Check out the release's commit
+        id: checkout_ref
         env:
           EVENT: ${{ github.event_name }}
           TAG: ${{ inputs.version }}
@@ -89,12 +99,18 @@ jobs:
           fi
           # -setup.exe and -windows-x64- are what updater.pick_asset looks
           # for: keep both, or installed apps stop finding their updates
-          BASE="StreamSync-$FILE-windows-x64-$(git rev-parse --short HEAD)-setup"
+          SHA=$(git rev-parse --short HEAD)
+          BASE="StreamSync-$FILE-windows-x64-$SHA-setup"
+          ARTIFACT="windows-installer-$FILE-$SHA"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           echo "VERSION=$FILE" >> "$GITHUB_ENV"
           echo "SETUP_BASE=$BASE" >> "$GITHUB_ENV"
           echo "SETUP=$BASE.exe" >> "$GITHUB_ENV"
-          echo "Building StreamSync $FILE from $(git rev-parse --short HEAD)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$FILE" >> "$GITHUB_OUTPUT"
+          echo "setup=$BASE.exe" >> "$GITHUB_OUTPUT"
+          echo "artifact=$ARTIFACT" >> "$GITHUB_OUTPUT"
+          echo "Building StreamSync $FILE from $SHA"
 
       # The versions in constraints.txt, so what ships is what CI tested. A
       # tag from before that file is rebuilt the way it was built then,
@@ -160,8 +176,24 @@ jobs:
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{DD7E9DD2-921F-4429-9816-2D38D54DF06B}_is1'
           $shown = (Get-ItemProperty $key).DisplayVersion
           if ($shown -ne $env:VERSION) { throw "installed as version '$shown', not $env:VERSION" }
-          $run = Start-Process "$dir\StreamSync.exe" -ArgumentList '--netcheck' -Wait -PassThru
-          if ($run.ExitCode -ne 0) { throw "the installed app's --netcheck exited $($run.ExitCode)" }
+          $netOut = Join-Path $env:RUNNER_TEMP 'netcheck.out.txt'
+          $netErr = Join-Path $env:RUNNER_TEMP 'netcheck.err.txt'
+          $run = Start-Process "$dir\StreamSync.exe" -ArgumentList '--netcheck' `
+                 -RedirectStandardOutput $netOut -RedirectStandardError $netErr -Wait -PassThru
+          if (Test-Path $netOut) { Get-Content $netOut }
+          if (Test-Path $netErr) { Get-Content $netErr }
+          if ($run.ExitCode -ne 0 -or -not (Select-String -Path $netOut -Pattern 'NETCHECK OK' -Quiet)) {
+            throw "the installed app's --netcheck failed (exit $($run.ExitCode))"
+          }
+          $diagOut = Join-Path $env:RUNNER_TEMP 'diagnose.out.txt'
+          $diagErr = Join-Path $env:RUNNER_TEMP 'diagnose.err.txt'
+          $run = Start-Process "$dir\StreamSync.exe" -ArgumentList '--diagnose' `
+                 -RedirectStandardOutput $diagOut -RedirectStandardError $diagErr -Wait -PassThru
+          if (Test-Path $diagOut) { Get-Content $diagOut }
+          if (Test-Path $diagErr) { Get-Content $diagErr }
+          if ($run.ExitCode -ne 0 -or -not (Select-String -Path $diagOut -Pattern 'StreamSync diagnostics' -Quiet)) {
+            throw "the installed app's --diagnose failed (exit $($run.ExitCode))"
+          }
           $p = Start-Process "$dir\unins000.exe" -Wait -PassThru `
                  -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           if ($p.ExitCode -ne 0) { throw "uninstaller exited $($p.ExitCode)" }
@@ -171,45 +203,81 @@ jobs:
           if (Test-Path $key) { throw "uninstall left its registry entry" }
           "Installed $env:VERSION per user, ran it, uninstalled cleanly."
 
-      # --clobber: a re-run replaces what an earlier, failed run attached.
-      # After the #: the label the release page shows instead of the file
-      # name (see release.yml's disk images). ASCII only: this runs in Git
-      # Bash on Windows.
-      - name: Attach the installer to the release
+      # Keep PR builds strictly read-only: only non-PR runs hand the
+      # installer off to the separate upload job below.
+      - name: Hand off the installer for release upload
         if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" "$SETUP#Windows - StreamSync $VERSION installer" --repo "$GITHUB_REPOSITORY" --clobber
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.checkout_ref.outputs.artifact }}
+          path: ${{ env.SETUP }}
+          if-no-files-found: error
+          retention-days: 1
 
-      # A draft gets its SHA256SUMS (and signature) from the Release
-      # workflow's publish job, which checksums everything attached. A
-      # release that is already published keeps its disk images' lines
-      # exactly as they are, gains one for the installer, and is signed
-      # again - an old signature cannot cover the new line.
-      - name: Add the installer to a published release's SHA256SUMS
-        if: github.event_name != 'pull_request'
+  # Runs only outside pull requests so PR builds never hold contents: write.
+  # For a published release, SHA256SUMS is updated and signed BEFORE the
+  # installer is uploaded, and all three files go up in one gh release upload
+  # call so a live release is never left serving an unchecksummed installer.
+  attach:
+    name: Attach installer to release
+    needs: windows
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v7
+        with:
+          name: ${{ needs.windows.outputs.artifact }}
+
+      - name: Upload the installer (and signed SHA256SUMS if published)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          PYTHON: python
+          TAG: ${{ needs.windows.outputs.tag }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          SETUP: ${{ needs.windows.outputs.setup }}
+          PYTHON: python3
         run: |
           draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft -q .isDraft)
           if [ "$draft" != "false" ]; then
+            gh release upload "$TAG" "$SETUP#Windows - StreamSync $VERSION installer" \
+              --repo "$GITHUB_REPOSITORY" --clobber
             echo "$TAG is a draft; its publish job writes SHA256SUMS."
             exit 0
           fi
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git checkout -q "refs/tags/$TAG"
+          fi
+          if ! git cat-file -e HEAD:ci/sign_sums.sh 2>/dev/null; then
+            git checkout -q "$GITHUB_SHA" -- ci/sign_sums.sh
+          fi
+          # sign_sums.sh checks the secret against updater.RELEASE_KEY with
+          # sigcheck (and updater imports netcerts at top level). A tag from
+          # before signed releases lacks them, so take all three from this
+          # workflow's commit. The app is already built and packed by now.
+          if ! git cat-file -e HEAD:sigcheck.py 2>/dev/null ||
+             ! git cat-file -e HEAD:netcerts.py 2>/dev/null ||
+             ! git grep -q '^RELEASE_KEY' HEAD -- updater.py; then
+            git checkout -q "$GITHUB_SHA" -- sigcheck.py updater.py netcerts.py
+          fi
+
           mkdir -p sums
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern SHA256SUMS --dir sums --clobber
-          # In Python, not print-and-redirect: text-mode stdout on Windows
-          # would end the new line in \r\n, and sha256sum -c elsewhere
-          # would then look for a file whose name ends in \r.
-          python - <<'EOF'
+          python3 - <<'EOF'
           import hashlib, os
           setup = os.environ["SETUP"]
           old = open("sums/SHA256SUMS", encoding="utf-8").read().splitlines()
           keep = [l for l in old if l.strip() and "-windows-x64-" not in l]
-          digest = hashlib.sha256(open(setup, "rb").read()).hexdigest()
+          with open(setup, "rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
           new = keep + [f"{digest}  {setup}"]
           if [l for l in new if ".dmg" in l] != [l for l in old if ".dmg" in l]:
               raise SystemExit("The disk images' checksums changed; not uploading.")
@@ -217,15 +285,10 @@ jobs:
               f.write("\n".join(new) + "\n")
           print("\n".join(new))
           EOF
-          # sign_sums.sh checks the secret against updater.RELEASE_KEY with
-          # sigcheck. A tag from before signed releases has neither, so take
-          # both from this workflow's commit. The app is already built and
-          # packed by now, so this changes nothing that ships.
-          if ! git cat-file -e HEAD:sigcheck.py 2>/dev/null ||
-             ! git grep -q '^RELEASE_KEY' HEAD -- updater.py; then
-            git checkout -q "$GITHUB_SHA" -- sigcheck.py updater.py
-          fi
+
           bash ci/sign_sums.sh SHA256SUMS
-          gh release upload "$TAG" "SHA256SUMS#Checksums (SHA256SUMS) - optional" \
+          gh release upload "$TAG" \
+            "$SETUP#Windows - StreamSync $VERSION installer" \
+            "SHA256SUMS#Checksums (SHA256SUMS) - optional" \
             "SHA256SUMS.sig#Checksums signature (SHA256SUMS.sig) - optional" \
             --repo "$GITHUB_REPOSITORY" --clobber

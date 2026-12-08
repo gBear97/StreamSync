@@ -850,7 +850,9 @@ No Mac at hand to build on? The **Build macOS app** GitHub Actions
 workflow compiles `StreamSync.app` on GitHub's macOS machines - for both
 Apple Silicon (`arm64`) and Intel (`x86_64`) - on every push to `main`,
 on pull requests, or on demand (Actions tab > Build macOS app > Run
-workflow). Each run attaches a disk image named for the build - e.g.
+workflow). Pushes to `main` and manual runs attach a disk image named for
+the build (pull requests verify the build and mount check without
+uploading an artifact) - e.g.
 `StreamSync-2.0.0-arm64-129a805.dmg`, the version from `version.py` plus
 the commit it came from. These per-commit builds are **not signed** -
 only tagged releases are - so clear the download quarantine once
@@ -988,10 +990,9 @@ maintainer's password manager. Setting up the secret means pasting that
 stored PEM - the whole file, `BEGIN` and `END` lines included. Do not
 make a new key for it.
 
-Check the PEM before saving the secret. The workflow only checks at the
-start that the secret is *there*; whether it is the *right* key is
-checked by `ci/sign_sums.sh` in the last job, after both Macs have been
-built and notarized, so a wrong key costs a whole release run. Save the
+Check the PEM before saving the secret. The release workflow checks it
+against `updater.RELEASE_KEY` via `ci/sign_sums.sh` before any build
+starts, and checks it again when signing the real checksums. Save the
 PEM **outside the repository**, as `~/release-key.pem` - never inside the
 checkout, where one `git add -A` would commit it (`.gitignore` refuses
 `*.pem`, `*.p12`, `*.p8`, `*.key`, `*.pfx` and `.env*` too, but only as a
@@ -1025,8 +1026,9 @@ nothing of the key:
 gh workflow run check-release-key.yml
 ```
 
-It also runs on pull requests that touch `version.py`, `updater.py`,
-`sigcheck.py` or `ci/sign_sums.sh`.
+It also runs on pushes to `main` that touch `version.py`, `updater.py`,
+`sigcheck.py` or `ci/sign_sums.sh` (never on pull requests, so PR code
+never has access to the signing key).
 
 The private key **never goes in the repository**: it lives in the
 maintainer's password manager and in the repository secret, nowhere
@@ -1067,7 +1069,10 @@ A test cannot catch this from a source checkout, because there the
 system's own certificates are present and everything passes. So CI runs
 `StreamSync --netcheck` against the built Mac bundle and the installed
 Windows app, and fails if it cannot complete a verified request to
-GitHub. You can run the same command against your own copy.
+GitHub. You can run the same command against your own copy (on Windows,
+`StreamSync.exe` is built with `--windowed`, so redirect stdout — e.g.
+`StreamSync.exe --netcheck | more` or `> netcheck.txt` — or run
+`python streamsync.py --netcheck` from source).
 
 ## Credits
 

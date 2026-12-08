@@ -5,12 +5,15 @@ name: Check the release signing key
 # throwaway file and refuses a key whose public half is not
 # updater.RELEASE_KEY. A release would otherwise find out only in its
 # last job, after both Macs have notarized. Run it by hand after setting
-# or replacing the secret; it also runs on pull requests that touch the
-# key, the verifier or the version.
+# or replacing the secret; it also runs on pushes to main that touch the
+# key, the verifier or the version (never on pull requests, so unreviewed
+# PR code never sees RELEASE_SIGNING_KEY).
 
 on:
   workflow_dispatch:
-  pull_request:
+  push:
+    branches:
+      - main
     paths:
       - version.py
       - updater.py

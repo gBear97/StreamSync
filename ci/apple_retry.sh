@@ -28,10 +28,11 @@
 # still fails at once, with the command's own words and exit status;
 # waiting would not change the answer, only delay it.
 #
-# Each try's output is printed when the command finishes: a try that will
-# be repeated goes to stderr, the last one to stdout. A caller that reads
-# stdout - notarize.sh reads notarytool's JSON - then gets only the answer
-# that counted, and the log still shows every try.
+# Each try's stdout and stderr are captured separately: a try that will
+# be repeated prints both to stderr; the last try emits stdout to fd 1
+# and stderr to fd 2. A caller that reads stdout - notarize.sh reads
+# notarytool's JSON - then gets clean stdout unpolluted by stderr
+# warnings, and the log still shows every try.
 #
 # APPLE_RETRY_PAUSE overrides the first pause (30 s); the later ones are
 # two and three times as long.
@@ -68,20 +69,27 @@ NETWORK+='|The timestamp service is not available'
 tool=$1
 [ "$tool" = xcrun ] && tool=${2:-xcrun}
 
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+out_f="$tmp/out"
+err_f="$tmp/err"
+
 for try in $(seq 1 "$TRIES"); do
-    out=$("$@" 2>&1)
+    "$@" >"$out_f" 2>"$err_f"
     status=$?
-    if [ "$status" -eq 0 ] || ! grep -qE "$NETWORK" <<< "$out"; then
-        [ -n "$out" ] && printf '%s\n' "$out"
+    if [ "$status" -eq 0 ] || ! grep -qE "$NETWORK" "$out_f" "$err_f"; then
+        cat "$out_f"
+        cat "$err_f" >&2
         exit "$status"
     fi
     if [ "$try" -eq "$TRIES" ]; then
-        [ -n "$out" ] && printf '%s\n' "$out"
+        cat "$out_f"
+        cat "$err_f" >&2
         echo "$tool could not reach Apple in $TRIES tries (exit $status)." >&2
         echo "Nothing here says the build is bad; re-run the failed jobs." >&2
         exit "$status"
     fi
-    printf '%s\n' "$out" >&2
+    cat "$out_f" "$err_f" >&2
     pause=$(( PAUSE * try ))
     echo "$tool lost its connection to Apple (try $try of $TRIES);" \
          "trying again in $pause s." >&2

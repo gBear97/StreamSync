@@ -21,10 +21,11 @@
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
     <true/>
 
-    <!-- PyInstaller's bootloader relaunches itself with DYLD_* set so the
-         bundled libraries resolve. -->
-    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
-    <true/>
+    <!-- com.apple.security.cs.allow-dyld-environment-variables is
+         intentionally omitted: PyInstaller 6's onedir .app resolves bundled
+         libraries through @loader_path/@rpath without DYLD_*, and combining
+         it with disable-library-validation allows local TCC hijacking via
+         DYLD_INSERT_LIBRARIES. -->
 
     <!-- Audio sync records from an input device when one is picked under
          Listen to (BlackHole, a microphone), and the watch-party host's
