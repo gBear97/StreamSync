@@ -299,7 +299,7 @@ def install_fakes(stream):
             peaks.append((ncc, shift + lag))
         seen = [pk for pk in peaks if lo <= pk[1] <= hi]
         if not seen:
-            return P("missing", None, 0.05, 0.0, 1.0, 0.0)
+            return P("missing", 0.0, 0.05, 0.0, 1.0, 0.0)
         # the best peak in the look, standing clear of the other if that
         # is in the look too
         ncc, best = max(seen)
@@ -682,79 +682,90 @@ class SlowSession:
     """A session whose stop() hangs, as a websocket closing handshake does
     when the relay has gone away - and whose stop flag only goes up once
     it is done, so a caller that relies on stop() for it is caught."""
-    def __init__(self, hang=5.0, order=None, name="session"):
+    def __init__(self, hang=5.0, order=None, name="session", release=None):
         self.stop_flag = threading.Event()
         self.hang = hang
         self.order = order if order is not None else []
         self.name = name
         self.called = threading.Event()
+        self.release = release
 
     def stop(self):
         self.called.set()
-        time.sleep(self.hang)
+        if self.release is not None:
+            self.release.wait(self.hang)
+        else:
+            time.sleep(self.hang)
         self.stop_flag.set()
         self.order.append(self.name)
 
 
 def test_session_teardown_does_not_block():
-    ctl, stream, player, clock, q = make()
-    sess = ctl.session = SlowSession()
-    t = time.perf_counter()
-    ctl.leave()
-    took = time.perf_counter() - t
-    assert took < 0.5, f"Leave blocked the UI thread for {took:.1f} s"
-    assert sess.stop_flag.is_set() and not ctl.session_running(), \
-        "the session was still running when Leave returned"
-    assert sess.called.wait(2), "the session was never stopped"
+    saved_wait = controller.SESSION_CLOSE_WAIT
+    controller.SESSION_CLOSE_WAIT = 0.35
+    unblock = threading.Event()
+    try:
+        ctl, stream, player, clock, q = make()
+        sess = ctl.session = SlowSession(release=unblock)
+        t = time.perf_counter()
+        ctl.leave()
+        took = time.perf_counter() - t
+        assert took < 0.25, f"Leave blocked the UI thread for {took:.2f} s"
+        assert sess.stop_flag.is_set() and not ctl.session_running(), \
+            "the session was still running when Leave returned"
+        assert sess.called.wait(2), "the session was never stopped"
 
-    ctl, stream, player, clock, q = make()
-    sess = ctl.session = SlowSession()
-    t = time.perf_counter()
-    ctl.close()
-    took = time.perf_counter() - t
-    assert took < controller.SESSION_CLOSE_WAIT + 0.5, \
-        f"quitting waited {took:.1f} s on the relay"
-    assert sess.stop_flag.is_set(), "the session was still running at quit"
+        ctl, stream, player, clock, q = make()
+        sess = ctl.session = SlowSession(release=unblock)
+        t = time.perf_counter()
+        ctl.close()
+        took = time.perf_counter() - t
+        assert took < controller.SESSION_CLOSE_WAIT + 0.25, \
+            f"quitting waited {took:.2f} s on the relay"
+        assert sess.stop_flag.is_set(), "the session was still running at quit"
 
-    # a relay that answers still gets its goodbye before the player stops
-    order = []
-    ctl, stream, player, clock, q = make()
-    ctl.session = SlowSession(hang=0.2, order=order)
-    player.stop = lambda: order.append("player")
-    ctl.close()
-    assert order == ["session", "player"], order
+        # a relay that answers still gets its goodbye before the player stops
+        order = []
+        ctl, stream, player, clock, q = make()
+        ctl.session = SlowSession(hang=0.05, order=order)
+        player.stop = lambda: order.append("player")
+        ctl.close()
+        assert order == ["session", "player"], order
 
-    # ...and so does one from a Leave just before quitting, which once
-    # found no session at quit and stopped the player under the goodbye
-    order = []
-    ctl, stream, player, clock, q = make()
-    ctl.session = SlowSession(hang=0.3, order=order)
-    player.stop = lambda: order.append("player")
-    ctl.leave()
-    ctl.close()
-    assert order == ["session", "player"], \
-        f"quitting after Leave stopped the player first: {order}"
+        # ...and so does one from a Leave just before quitting, which once
+        # found no session at quit and stopped the player under the goodbye
+        order = []
+        ctl, stream, player, clock, q = make()
+        ctl.session = SlowSession(hang=0.08, order=order)
+        player.stop = lambda: order.append("player")
+        ctl.leave()
+        ctl.close()
+        assert order == ["session", "player"], \
+            f"quitting after Leave stopped the player first: {order}"
 
-    # Leave, join another party, quit: both goodbyes go out first...
-    order = []
-    ctl, stream, player, clock, q = make()
-    ctl.session = SlowSession(hang=0.6, order=order, name="left")
-    player.stop = lambda: order.append("player")
-    ctl.leave()
-    ctl.session = SlowSession(hang=0.1, order=order, name="joined")
-    ctl.close()
-    assert order == ["joined", "left", "player"], order
+        # Leave, join another party, quit: both goodbyes go out first...
+        order = []
+        ctl, stream, player, clock, q = make()
+        ctl.session = SlowSession(hang=0.14, order=order, name="left")
+        player.stop = lambda: order.append("player")
+        ctl.leave()
+        ctl.session = SlowSession(hang=0.03, order=order, name="joined")
+        ctl.close()
+        assert order == ["joined", "left", "player"], order
 
-    # ...but two dead relays still hold quitting SESSION_CLOSE_WAIT in all
-    ctl, stream, player, clock, q = make()
-    ctl.session = SlowSession()
-    ctl.leave()
-    ctl.session = SlowSession()
-    t = time.perf_counter()
-    ctl.close()
-    took = time.perf_counter() - t
-    assert took < controller.SESSION_CLOSE_WAIT + 0.5, \
-        f"quitting after Leave waited {took:.1f} s on the relays"
+        # ...but two dead relays still hold quitting SESSION_CLOSE_WAIT in all
+        ctl, stream, player, clock, q = make()
+        ctl.session = SlowSession(release=unblock)
+        ctl.leave()
+        ctl.session = SlowSession(release=unblock)
+        t = time.perf_counter()
+        ctl.close()
+        took = time.perf_counter() - t
+        assert took < controller.SESSION_CLOSE_WAIT + 0.25, \
+            f"quitting after Leave waited {took:.2f} s on the relays"
+    finally:
+        unblock.set()
+        controller.SESSION_CLOSE_WAIT = saved_wait
     print("sessions: Leave returns at once, quitting waits "
           f"{controller.SESSION_CLOSE_WAIT:.1f} s at most - for a goodbye "
           "from a Leave just before, too")
@@ -950,12 +961,19 @@ def test_failed_load_keeps_film():
     assert ctl.video_path is None and ctl._embedded_path is None, \
         f"a film that never loaded is named: {ctl.video_path!r}"
     ctl.load_file("film.mkv")
+    ctl._lined_up = ("film.mkv", player)
+    ctl._centre_count = 3
+    ctl._line.append(1.0)
+    ctl._disp = {"d": 1.0, "seen": 1.0}
     try:
         ctl.load_file("broken.mkv")
+        raise AssertionError("the second failed load did not raise")
     except controller.VLCError:
         pass
     assert ctl.video_path == "film.mkv" and ctl._embedded_path == "film.mkv", \
         (ctl.video_path, ctl._embedded_path)
+    assert ctl._lined_up == ("film.mkv", player) and ctl._centre_count == 3
+    assert list(ctl._line) == [1.0] and ctl._disp == {"d": 1.0, "seen": 1.0}
     print("failed load: the film that was in stays named; none is named "
           "when there was none")
 
@@ -1078,29 +1096,32 @@ def test_picture_settings_saved():
     import json
     import os
     import tempfile
-    path = os.path.join(tempfile.mkdtemp(), "streamsync.json")
     saved_path = controller.CONFIG_PATH
-    controller.CONFIG_PATH = controller.Path(path)
-    try:
-        ctl, *_ = make()
-        ctl.line_up, ctl.stream_key, ctl.film_lead = "picture", "willneff - Twitch", 0.0123
-        ctl.picture_lags = {"willneff - Twitch": {"lag": 0.142, "when": "2026-10-28 22:15",
-                                                  "cuts": 10}}
-        ctl.save_config({})
-        back, *_ = make()
-        back.load_config()
-        assert (back.line_up, back.stream_key, back.film_lead, back.picture_lags) == \
-            ("picture", "willneff - Twitch", 0.0123, ctl.picture_lags)
-        cfg = json.loads(open(path).read())
-        cfg.update(line_up="upside down", film_lead=0.9,
-                   picture_lags={"a": {"lag": 9.0}, "b": "x", "c": {"lag": 0.05}})
-        open(path, "w").write(json.dumps(cfg))
-        odd, *_ = make()
-        odd.load_config()
-        assert (odd.line_up, odd.film_lead, list(odd.picture_lags)) == ("sound", None, ["c"]), \
-            (odd.line_up, odd.film_lead, odd.picture_lags)
-    finally:
-        controller.CONFIG_PATH = saved_path
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "streamsync.json")
+        controller.CONFIG_PATH = controller.Path(path)
+        try:
+            ctl, *_ = make()
+            ctl.line_up, ctl.stream_key, ctl.film_lead = "picture", "willneff - Twitch", 0.0123
+            ctl.picture_lags = {"willneff - Twitch": {"lag": 0.142, "when": "2026-10-28 22:15",
+                                                      "cuts": 10}}
+            ctl.save_config({})
+            back, *_ = make()
+            back.load_config()
+            assert (back.line_up, back.stream_key, back.film_lead, back.picture_lags) == \
+                ("picture", "willneff - Twitch", 0.0123, ctl.picture_lags)
+            with open(path, encoding="utf-8") as f:
+                cfg = json.loads(f.read())
+            cfg.update(line_up="upside down", film_lead=0.9,
+                       picture_lags={"a": {"lag": 9.0}, "b": "x", "c": {"lag": 0.05}})
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(cfg))
+            odd, *_ = make()
+            odd.load_config()
+            assert (odd.line_up, odd.film_lead, list(odd.picture_lags)) == ("sound", None, ["c"]), \
+                (odd.line_up, odd.film_lead, odd.picture_lags)
+        finally:
+            controller.CONFIG_PATH = saved_path
     print("picture settings: saved and read back; values out of range are not believed")
 
 
@@ -1179,17 +1200,19 @@ def test_film_window_timed_after_sync():
         def still_first(*a):
             looks.append(1)
             return None if len(looks) == 1 else real(*a)
-        controller.picture_timing.film_lead = still_first
-        run_sync(ctl, ctl.sync, "")
-        assert len(looks) == 2 and [p for k, *p in drain(q) if k == "picture"], looks
-        # never clear: three looks, a line saying so, the lead kept
-        controller.picture_timing.film_lead = lambda *a: None
-        lead = ctl.film_lead
-        run_sync(ctl, ctl.sync, "")
-        assert ctl.film_lead == lead and any(
-            "could not be timed in 3 tries" in line for line in controller.diagnostics.lines), \
-            controller.diagnostics.lines[-3:]
-        controller.picture_timing.film_lead = real
+        try:
+            controller.picture_timing.film_lead = still_first
+            run_sync(ctl, ctl.sync, "")
+            assert len(looks) == 2 and [p for k, *p in drain(q) if k == "picture"], looks
+            # never clear: three looks, a line saying so, the lead kept
+            controller.picture_timing.film_lead = lambda *a: None
+            kept_lead = ctl.film_lead
+            run_sync(ctl, ctl.sync, "")
+            assert ctl.film_lead == kept_lead and any(
+                "could not be timed in 3 tries" in line for line in controller.diagnostics.lines), \
+                controller.diagnostics.lines[-3:]
+        finally:
+            controller.picture_timing.film_lead = real
     finally:
         restore_picture_fakes(saved)
     print(f"film window: its {lead * 1000:.1f} ms picture delay timed after a sync "
@@ -2294,27 +2317,28 @@ def test_watch_settings_saved():
     import json
     import tempfile
     from pathlib import Path
-    path = Path(tempfile.mkdtemp()) / "cfg.json"
     real = controller.CONFIG_PATH
-    controller.CONFIG_PATH = path
-    try:
-        ctl, *_ = make()
-        ctl.watch_enabled, ctl.watch_rule = False, "steady"
-        ctl.save_config({})
-        cfg = json.loads(path.read_text())
-        assert cfg["pause_with_stream"] is False and cfg["pause_rule"] == "steady"
-        assert "auto_follow" not in cfg
-        ctl2, *_ = make()
-        ctl2.load_config()
-        assert ctl2.watch_enabled is False and ctl2.watch_rule == "steady"
-        for old, on in (({"auto_follow": False}, False), ({"auto_follow": True}, True),
-                        ({}, True), ({"pause_rule": "bogus"}, True)):
-            path.write_text(json.dumps(old))
-            ctl3, *_ = make()
-            ctl3.load_config()
-            assert ctl3.watch_enabled is on and ctl3.watch_rule == "balanced", old
-    finally:
-        controller.CONFIG_PATH = real
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "cfg.json"
+        controller.CONFIG_PATH = path
+        try:
+            ctl, *_ = make()
+            ctl.watch_enabled, ctl.watch_rule = False, "steady"
+            ctl.save_config({})
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+            assert cfg["pause_with_stream"] is False and cfg["pause_rule"] == "steady"
+            assert "auto_follow" not in cfg
+            ctl2, *_ = make()
+            ctl2.load_config()
+            assert ctl2.watch_enabled is False and ctl2.watch_rule == "steady"
+            for old, on in (({"auto_follow": False}, False), ({"auto_follow": True}, True),
+                            ({}, True), ({"pause_rule": "bogus"}, True)):
+                path.write_text(json.dumps(old), encoding="utf-8")
+                ctl3, *_ = make()
+                ctl3.load_config()
+                assert ctl3.watch_enabled is on and ctl3.watch_rule == "balanced", old
+        finally:
+            controller.CONFIG_PATH = real
     print("watcher settings: saved and read back; Follow off carries over as off")
 
 
@@ -2334,6 +2358,367 @@ def test_watch_failures_reported():
     assert len(controller.diagnostics.blocks) == 1, "want one traceback per run"
     assert player.playing, "an unreadable film was taken for a pause"
     print("watcher: an unreadable film is reported once and said on its line")
+
+
+def test_line_thread_safety_and_epoch():
+    """A3: concurrent _line mutations/reads never raise, and a displaced-sound
+    search from an older _line_epoch is discarded after _line_break()."""
+    ctl, stream, player, clock, q, state = differing_copy()
+    errors = []
+
+    def writer():
+        try:
+            for i in range(250):
+                clock.now += ctl.watch_step(state)
+                if i % 13 == 0:
+                    ctl._note_displaced(-1.5, clock.now, "stress")
+        except Exception as e:
+            errors.append(e)
+
+    def reader():
+        try:
+            for i in range(250):
+                t = clock.now
+                ctl._on_line(t)
+                ctl._displaced(t)
+                if i % 17 == 0:
+                    ctl._line_break(t, "stress")
+        except Exception as e:
+            errors.append(e)
+
+    t1, t2 = threading.Thread(target=writer), threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not errors, errors
+
+    # Stale _watch_displaced from an older epoch must not write _disp
+    ctl, stream, player, clock, q, state = differing_copy()
+    epoch_before = ctl._line_epoch
+    stream.sound_lag = -2.0
+    ctl._line_break(clock.now, "test")
+    ctl._watch_displaced(state, ctl._gen, "film.mkv",
+                         player.pos() - ctl.placement_offset(), clock.now, epoch_before)
+    assert ctl._disp is None, f"stale _watch_displaced set _disp: {ctl._disp}"
+    print("A3: _line lock prevents concurrent races; stale _watch_displaced epoch ignored")
+
+
+def test_displaced_clears_and_real_pause_followed():
+    """A4: returning to own-place sound clears _disp promptly, and a real pause
+    of ~WATCH_DISP_TOL without active displaced sound follows the stream's sound."""
+    ctl, stream, player, clock, q, state = differing_copy()
+    stream.sound_lag = -2.0
+    watch(ctl, clock, 6.0, state=state)
+    assert ctl._disp is not None, "expected displaced sound to be noted"
+    stream.sound_lag = 0.0
+    watch(ctl, clock, 4.0, state=state)
+    assert ctl._disp is None, f"_disp was not cleared after own-place sound returned: {ctl._disp}"
+    # Now pause the stream for 2.0 s (= WATCH_DISP_TOL) and resume: must follow sound
+    stream.pause()
+    watch(ctl, clock, 2.0, state=state)
+    assert not player.playing
+    stream.play()
+    watch(ctl, clock, 2.0, state=state)
+    assert in_sync(player, stream), f"real 2s pause was mis-placed: {player.pos() - stream.pos():+.2f}s"
+    print("A4: _disp clears after sustained own-place looks; real 2s pause follows sound")
+
+
+def test_auto_probe_uses_centre_when_latched():
+    """A5: _auto_probe passes centre=False before _centre_on() latches and
+    centre=True once latched."""
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    stream.find_centre.clear()
+    ctl._auto_probe("film.mkv", stream.pos() - 30, stream.pos() + 30)
+    assert stream.find_centre == [False], stream.find_centre
+
+    ctl, stream, player, clock, q, state = differing_copy()
+    assert ctl._centre_on()
+    stream.find_centre.clear()
+    ctl._auto_probe("film.mkv", stream.pos() - 30, stream.pos() + 30)
+    assert stream.find_centre == [True], stream.find_centre
+    print("A5: _auto_probe respects _centre_on() latch")
+
+
+def test_far_hit_invalidation():
+    """A6: a slow wide search whose stream went silent before it returned is
+    discarded; a manual Resync while paused invalidates an in-flight far_hit."""
+    # 1. Slow _watch_far during which stream goes silent
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    watch(ctl, clock, 1.5, state=state)
+    assert not player.playing
+    t0 = clock.now - controller.WATCH_FAR_LISTEN - 1.5   # > WATCH_FAR_TAIL old
+    state["far_hit"] = (state["token"], stream.pos(), t0)
+    stream.silent = True
+    seeks = len(player.seeks)
+    clock.now += ctl.watch_step(state)
+    assert not player.playing and len(player.seeks) == seeks, \
+        "stale slow far_hit resumed a now-silent stream"
+
+    # 2. Manual Resync while paused invalidates pre-Resync far_hit
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    watch(ctl, clock, 1.5, state=state)
+    assert not player.playing
+    old_token = state["token"]
+    state["far_hit"] = (old_token, stream.pos(), clock.now - controller.WATCH_FAR_LISTEN)
+    worker = press(ctl, ctl.resync, "")
+    clock.now += ctl.watch_step(state)   # sees _busy while paused -> bumps token, drops far_hit
+    assert state["token"] > old_token and state["far_hit"] is None, state
+    worker()
+    assert not player.playing
+    print("A6: stale slow far_hit rejected on silent tail; Resync invalidates far_hit")
+
+
+def test_stale_workers_and_failed_switch():
+    """A7: switching to Film B mid-sync, mid-auto, mid-watch, or mid-refine never
+    moves Film B to Film A's timestamp; failed use_embedded() keeps external."""
+    # 1. Film B loaded mid manual sync
+    ctl, stream, player, clock, q = make()
+    ctl._loopback().on_capture = lambda: ctl.load_file("film_b.mkv")
+    run_sync(ctl, ctl.sync, "")
+    assert ctl.video_path == "film_b.mkv" and not player.seeks, \
+        f"stale sync sought Film B: {player.seeks}"
+
+    # 2. Film B loaded mid auto_step
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    player.anchor = (player.pos() - 1.5, clock())
+    seeks = len(player.seeks)
+    ctl._loopback().on_capture = lambda: ctl.load_file("film_b.mkv")
+    ctl.auto_step(new_state())
+    assert ctl.video_path == "film_b.mkv" and len(player.seeks) == seeks, \
+        "stale auto_step sought Film B"
+
+    # 3. Film B loaded mid watch_step capture
+    ctl, stream, player, clock, q, state = watching()
+    seeks = len(player.seeks)
+    stream.pause()
+    ctl._loopback().on_capture = lambda: ctl.load_file("film_b.mkv")
+    ctl.watch_step(state)
+    assert ctl.video_path == "film_b.mkv" and len(player.seeks) == seeks
+
+    # 4. Film B loaded mid _refine_worker
+    ctl, stream, player, clock, q = make()
+    stream.coarse, stream.unclear = 0.021, 1
+    looks = []
+
+    def swap_on_refine():
+        looks.append(1)
+        if len(looks) == 2:
+            ctl.load_file("film_b.mkv")
+
+    ctl._loopback().on_capture = swap_on_refine
+    run_sync(ctl, ctl.sync, "")
+    assert ctl.video_path == "film_b.mkv" and not player.nudges, \
+        f"stale refine nudged Film B: {player.nudges}"
+
+    # 5. Failed use_embedded() keeps self.player on external
+    ctl, stream, embedded, external, q = switchable()
+    broken = BrokenFilmPlayer(clock)
+    ctl.embedded = broken
+    ctl.player = broken
+    run_sync(ctl, ctl.use_external, False)
+    run_sync(ctl, ctl.load_file, "broken.mkv")
+    assert ctl.player is external
+    try:
+        ctl.use_embedded()
+        raise AssertionError("use_embedded did not propagate VLCError")
+    except controller.VLCError:
+        pass
+    assert ctl.player is external, "failed use_embedded switched away from external player"
+    print("A7: film switch invalidates in-flight sync/auto/watch/refine; failed use_embedded keeps external")
+
+
+def test_line_break_on_sync_and_byhand():
+    """A8: manual sync while playing and pausing by hand both call _line_break()."""
+    ctl, stream, player, clock, q, state = differing_copy()
+    stream.sound_lag = -2.0
+    watch(ctl, clock, 6.0, state=state)
+    assert ctl._on_line(clock.now) and ctl._disp is not None
+    stream.sound_lag = 0.0
+    run_sync(ctl, ctl.sync, "")
+    assert not ctl._on_line(clock.now) and ctl._disp is None, \
+        "manual sync in playing mode did not break the line"
+
+    ctl, stream, player, clock, q, state = differing_copy()
+    stream.sound_lag = -2.0
+    watch(ctl, clock, 6.0, state=state)
+    assert ctl._on_line(clock.now) and ctl._disp is not None
+    player.pause()
+    watch(ctl, clock, 0.3, state=state)
+    assert state["shown"] == "byhand" and not ctl._on_line(clock.now) and ctl._disp is None, \
+        "pausing by hand did not break the line"
+    print("A8: manual sync while playing and pausing by hand break the line")
+
+
+def test_controller_hardening():
+    """Medium/low controller fixes: reset_offset shift, silence-while-settling reset,
+    close() stops external, strict load_config validation, _time_film_once clock jump
+    guard, parse_time finiteness/sign checks, and session_running() stopping hosting."""
+    import json
+    import tempfile
+    from pathlib import Path
+
+    # 1. reset_offset shifts playback back by -old_offset
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    ctl.nudge(0.25)
+    assert abs(ctl.offset - 0.25) < 1e-9
+    ctl.reset_offset()
+    assert ctl.offset == 0.0 and abs(player.nudges[-1] + 0.25) < 1e-9, player.nudges
+
+    # 2. Silence-while-settling resets missing/not_heard when sound returns
+    ctl, stream, player, clock, q, state = watching()
+    player.settle = 5.0
+    stream.pause()
+    watch(ctl, clock, 1.0, state=state)
+    stream.play()
+    watch(ctl, clock, 0.5, state=state)
+    assert player.settling()
+    stream.pause()
+    clock.now += ctl.watch_step(state)   # 1 silent look while settling
+    assert state["missing"] >= 1
+    stream.play()
+    clock.now += ctl.watch_step(state)   # sound returns while still settling
+    assert state["missing"] == 0 and state["not_heard"] == 0, state
+
+    # 3. close() stops external player even when embedded is active
+    ctl, stream, embedded, external, q = switchable()
+    ext_stopped = [0]
+    external.stop = lambda: ext_stopped.__setitem__(0, ext_stopped[0] + 1)
+    assert ctl.player is embedded
+    ctl.close()
+    assert ext_stopped[0] == 1, ext_stopped
+
+    # 4. load_config rejects bool/NaN/inf and non-string/unhashable fields
+    saved_cfg = controller.CONFIG_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg_path = Path(tmp) / "bad.json"
+        controller.CONFIG_PATH = cfg_path
+        try:
+            cfg_path.write_text(json.dumps({
+                "pause_rule": ["unhashable"],
+                "audio_device": 12345,
+                "video_path": 42,
+                "stream_key": {"bad": 1},
+                "line_up": ["picture"],
+                "film_lead": True,
+                "picture_lags": {
+                    "bool_lag": {"lag": True},
+                    "str_lag": {"lag": "0.1"},
+                    "ok": {"lag": 0.12},
+                },
+                "auto_interval": True,
+            }), encoding="utf-8")
+            bad_ctl, *_ = make()
+            bad_cfg = bad_ctl.load_config()
+            assert bad_ctl.watch_rule == "balanced"
+            assert bad_ctl.audio_device == ""
+            assert bad_ctl.film_to_restore(bad_cfg) is None
+            assert bad_ctl.stream_key == ""
+            assert bad_ctl.line_up == "sound"
+            assert bad_ctl.film_lead is None
+            assert list(bad_ctl.picture_lags) == ["ok"], bad_ctl.picture_lags
+            assert bad_ctl.auto_interval == 30
+            # NaN / inf in JSON (Python json supports them unless filtered)
+            cfg_path.write_text('{"film_lead": NaN, "picture_lags": {"x": {"lag": Infinity}}}',
+                                encoding="utf-8")
+            bad2, *_ = make()
+            bad2.load_config()
+            assert bad2.film_lead is None and bad2.picture_lags == {}
+        finally:
+            controller.CONFIG_PATH = saved_cfg
+
+    # 5. _time_film_once rejects mid-grab player clock jump > 15 ms
+    ctl, stream, player, clock, q = make()
+    film = FakeFilm()
+    saved_pf = picture_fakes(ctl, clock, film, lambda t: player.pos())
+    try:
+        run_sync(ctl, ctl.sync, "")
+        ctl.film_picture_rect = lambda: (0, 0, 640, 360)
+        real_grab = ctl.grab
+
+        def jumping_grab(rect, seconds, width):
+            res = real_grab(rect, seconds, width)
+            player.anchor = (player.anchor[0] + 0.05, player.anchor[1])  # 50 ms jump
+            return res
+
+        ctl.grab = jumping_grab
+        got = ctl._time_film_once(player, lambda: False, "film.mkv")
+        assert got == {}, f"clock jump > 15 ms was accepted: {got}"
+    finally:
+        restore_picture_fakes(saved_pf)
+
+    # 6. parse_time rejects NaN, inf, and negative components
+    for bad in ("nan", "NaN", "inf", "-inf", "-10", "1:-30", "-1:00", "0:0:-1"):
+        try:
+            v = controller.parse_time(bad)
+            raise AssertionError(f"parse_time({bad!r}) returned {v!r}")
+        except ValueError:
+            pass
+
+    # 7. session_running() is a pure read-only predicate (does not tear down hosting);
+    #    close() stops leftover hosting cleanly.
+    ctl, *_ = make()
+    stopped = [0]
+
+    class FakeHosting:
+        def stop(self):
+            stopped[0] += 1
+
+        def kill(self):
+            pass
+
+    ctl.hosting = FakeHosting()
+    ctl.session = types.SimpleNamespace(stop_flag=threading.Event(), stop=lambda: None)
+    ctl.session.stop_flag.set()
+    assert ctl.session_running() is False
+    assert stopped[0] == 0 and ctl.hosting is not None, (stopped, ctl.hosting)
+    ctl.close()
+    assert stopped[0] == 1 and ctl.hosting is None, (stopped, ctl.hosting)
+
+    # 8. Manual Sync (_gen bump) during external VLC load must NOT abort/pause the load
+    #    or skip set_mute, while a newer film load or switch back DOES abort it.
+    ctl, stream, embedded, external, q = switchable()
+    load_entered = threading.Event()
+    load_release = threading.Event()
+    muted_seen = []
+    paused_seen = []
+
+    class SlowExternal(FilmPlayer):
+        def load(self, path):
+            load_entered.set()
+            load_release.wait(2.0)
+            super().load(path)
+            self.playing = True
+
+        def pause(self):
+            paused_seen.append(1)
+            super().pause()
+
+        def set_mute(self, m):
+            muted_seen.append(m)
+
+    slow_ext = SlowExternal(clock)
+    ctl.external = slow_ext
+    ctl.load_file("film.mkv")
+    embedded.anchor = (12.0, clock())
+    ctl.use_external(True)
+    assert load_entered.wait(2.0), "external load thread did not start"
+    # Simulate manual Sync incrementing _gen while external VLC is loading
+    with ctl._lock:
+        ctl._gen += 1
+    load_release.set()
+    deadline = time.monotonic() + 2.0
+    while not muted_seen and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert slow_ext.films == ["film.mkv"], slow_ext.films
+    assert muted_seen == [True] and not paused_seen, (muted_seen, paused_seen)
+    print("controller hardening: reset_offset, settling reset, close external, config checks, "
+          "clock-jump reject, parse_time, pure session_running, external _load_gen")
 
 def main():
     test_nudged_film_left_alone()
@@ -2392,6 +2777,13 @@ def main():
     test_watch_stands_aside()
     test_watch_settings_saved()
     test_watch_failures_reported()
+    test_line_thread_safety_and_epoch()
+    test_displaced_clears_and_real_pause_followed()
+    test_auto_probe_uses_centre_when_latched()
+    test_far_hit_invalidation()
+    test_stale_workers_and_failed_switch()
+    test_line_break_on_sync_and_byhand()
+    test_controller_hardening()
     print("CONTROLLER TEST PASSED")
 
 

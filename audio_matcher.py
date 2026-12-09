@@ -121,15 +121,21 @@ def decode_audio(path, t0, dur, sr=SR):
 # and skipping the extension decodes several times faster. The option
 # belongs to ffmpeg's DTS decoder; every other decoder leaves it unused.
 DTS_CORE_ONLY = ("-core_only", "1")
+DECODE_TIMEOUT = 180.0
 
 
 def _decode(path, t0, dur, sr, decoder_opts):
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostats",
-           *decoder_opts, "-ss", f"{max(t0, 0.0):.3f}", "-i", path,
-           "-t", f"{dur:.3f}", "-vn", "-sn", "-ac", "1", "-ar", str(sr),
+           *decoder_opts, "-ss", f"{max(t0, 0.0):.6f}", "-i", path,
+           "-t", f"{dur:.6f}", "-vn", "-sn", "-ac", "1", "-ar", str(sr),
            "-af", "aresample=async=1:first_pts=0", "-f", "f32le", "-"]
-    out = subprocess.run(cmd, capture_output=True, creationflags=_creationflags())
-    return np.frombuffer(out.stdout, dtype=np.float32)
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=DECODE_TIMEOUT,
+                             creationflags=_creationflags())
+    except subprocess.TimeoutExpired:
+        raise MatchError("ffmpeg timed out decoding audio from the file.")
+    raw = out.stdout
+    return np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.float32)
 
 
 # The film's centre channel, for Pause with the stream (film_presence). A
@@ -183,11 +189,16 @@ def decode_presence(path, t0, dur, sr=SR):
 def _decode_both(path, t0, dur, sr, decoder_opts):
     """(frames, 2) float32: the mix, then the centre."""
     cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostats",
-           *decoder_opts, "-ss", f"{max(t0, 0.0):.3f}", "-i", path,
-           "-t", f"{dur:.3f}", "-vn", "-sn", "-af", _MIX_AND_CENTRE.format(sr=sr),
+           *decoder_opts, "-ss", f"{max(t0, 0.0):.6f}", "-i", path,
+           "-t", f"{dur:.6f}", "-vn", "-sn", "-af", _MIX_AND_CENTRE.format(sr=sr),
            "-f", "f32le", "-"]
-    out = subprocess.run(cmd, capture_output=True, creationflags=_creationflags())
-    x = np.frombuffer(out.stdout, dtype=np.float32)
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=DECODE_TIMEOUT,
+                             creationflags=_creationflags())
+    except subprocess.TimeoutExpired:
+        raise MatchError("ffmpeg timed out decoding audio from the file.")
+    raw = out.stdout
+    x = np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.float32)
     return x[:x.size // 2 * 2].reshape(-1, 2)
 
 
@@ -273,13 +284,17 @@ def refine_match(samples, sr, path, t, search=REFINE_SEARCH):
     n = int(REFINE_WINDOW * SR)
     if x.ndim != 1 or x.size < 2 * n:
         return None
-    pad = int(search * SR)
-    ref = decode_audio(path, t - search, x.size / SR + 2 * search).astype(np.float64)
+    base = max(t - search, 0.0)
+    span = (t + search) - base
+    if span <= 0.0:
+        return None
+    pad_span = int(round(span * SR))
+    ref = decode_audio(path, base, x.size / SR + span).astype(np.float64)
     found = []
     for i0 in range(0, x.size - n + 1, n):
         w = x[i0:i0 + n].astype(np.float64)
-        seg = ref[i0:i0 + n + 2 * pad]
-        if seg.size < n + 2 * pad:
+        seg = ref[i0:i0 + n + pad_span]
+        if seg.size < n + pad_span:
             break
         size = 1 << int(np.ceil(np.log2(seg.size + n)))
         cross = np.fft.rfft(seg, size) * np.conj(np.fft.rfft(w, size))
@@ -291,9 +306,10 @@ def refine_match(samples, sr, path, t, search=REFINE_SEARCH):
         if cc[k] / noise < REFINE_PEAK or k == 0 or k == cc.size - 1:
             continue
         a, b, c = cc[k - 1], cc[k], cc[k + 1]
-        d = 0.5 * (a - c) / (a - 2 * b + c)
-        # this window is at film time (t - search) + (i0 + k + d) / SR
-        found.append(t - search + (k + d) / SR)
+        den = a - 2 * b + c
+        d = float(np.clip(0.5 * (a - c) / den, -1.0, 1.0)) if abs(den) > 1e-12 else 0.0
+        # this window is at film time base + (i0 + k + d) / SR
+        found.append(base + (k + d) / SR)
     if len(found) < 2:
         return None
     found = np.array(found)
@@ -668,6 +684,8 @@ def _note_typical(path, block):
 
 
 def _note_level(path, start, lv):
+    if lv.size == 0 or float(lv.max()) <= -120.0:
+        return
     live = lv[lv > lv.max() - PRESENCE_LIVE_DB]
     if live.size < 16:
         return
@@ -710,8 +728,19 @@ def typical_level(path):
         return float(np.median(list(seen.values())))
 
 
+def _capture_frames(n_samples, sr):
+    """Number of feature frames prep_capture(samples, sr) produces."""
+    n_rs = n_samples if sr == SR or n_samples == 0 else int(round(n_samples * SR / sr))
+    win = int(round(WIN_S * SR))
+    hop = int(round(HOP_S * SR))
+    if n_rs < win + hop:
+        raise MatchError("Audio clip too short to analyze.")
+    return (n_rs - win) // hop + 1
+
+
 def film_presence(path, samples, sr, at, lo=-PRESENCE_SEARCH, hi=PRESENCE_SEARCH,
-                  heard=PRESENCE_HEARD, missing=PRESENCE_MISSING, centre=True):
+                  heard=PRESENCE_HEARD, missing=PRESENCE_MISSING, centre=True,
+                  feats=None):
     """Is the film's sound in `samples` (a stream recording) where the film
     says it should be? `at` is the film time samples[0] would carry if the
     stream were exactly where the film places it; the stream's sound is
@@ -737,8 +766,14 @@ def film_presence(path, samples, sr, at, lo=-PRESENCE_SEARCH, hi=PRESENCE_SEARCH
     s_lo = int(round(-lo / HOP_S))
     s_hi = int(round(hi / HOP_S))
     i0 = int(round((at - block.start) / HOP_S))
-    C = prep_capture(samples, sr)
-    L = len(C)
+    if isinstance(samples, CaptureFeatures):
+        C = samples
+        L = len(C)
+        silent = False
+    else:
+        C = feats
+        L = len(C) if C is not None else _capture_frames(len(samples), sr)
+        silent = float(np.abs(samples).max(initial=0.0)) <= 1e-5
     if i0 - s_lo < 0 or i0 + L + s_hi > block.frames:
         # off the block's edge: the film is ending, or the look moved into
         # the next block between choosing it and getting here - nothing
@@ -747,20 +782,42 @@ def film_presence(path, samples, sr, at, lo=-PRESENCE_SEARCH, hi=PRESENCE_SEARCH
     typical = typical_level(path)
     if typical is None:          # every block so far was silence
         return Presence("quiet", None, 0.0, -math.inf, 0.0)
-    window = block.level_db[i0:i0 + L]
+    thresh = typical - PRESENCE_QUIET_DB
+    w0 = max(0, min(i0, block.frames - L))
+    window = block.level_db[w0:w0 + L]
     level = float(np.median(window)) - typical
-    loud = float(np.mean(window > typical - PRESENCE_QUIET_DB))
+    loud = float(np.mean(window > thresh))
+    wide = (hi - lo) > 2 * PRESENCE_SEARCH + 1e-6
     if loud < PRESENCE_LOUD_FRAC:
-        return Presence("quiet", None, 0.0, level, loud)
-    if float(np.abs(samples).max(initial=0.0)) <= 1e-5:
+        if not wide:
+            return Presence("quiet", None, 0.0, level, loud)
+        # Wide paused resume look: [at, at + L] may sit on a quiet pause
+        # right after dialogue while loud sound sits elsewhere in the span.
+        above = (block.level_db[i0 - s_lo:i0 + L + s_hi] > thresh).astype(np.int32)
+        cs = np.concatenate(([0], np.cumsum(above)))
+        max_loud = float((cs[L:] - cs[:-L]).max(initial=0)) / L
+        if max_loud < PRESENCE_LOUD_FRAC:
+            return Presence("quiet", None, 0.0, level, loud)
+        loud = max_loud
+    if silent:
         return Presence("missing", None, 0.0, level, loud)   # digital silence
+    if C is None:
+        C = prep_capture(samples, sr)
+    resid = (block.start + i0 * HOP_S) - at
     mix = _look(block.feats[i0 - s_lo:i0 + L + s_hi], C, s_lo)
+    if resid:
+        mix = mix._replace(shift=mix.shift + resid)
     cen = None
     if centre and block.centre is not None:
         cen = _look(block.centre[i0 - s_lo:i0 + L + s_hi], C, s_lo)
+        if resid:
+            cen = cen._replace(shift=cen.shift + resid)
     best, by = (cen, "centre") if cen is not None and cen.ncc > mix.ncc else (mix, "mix")
     return Presence(_presence_state(mix, cen, heard, missing), best.shift, best.ncc,
                     level, loud, best.clear, by, cen, mix)
+
+
+film_presence._accepts_feats = True
 
 
 def mix_only(p, heard=PRESENCE_HEARD, missing=PRESENCE_MISSING):
@@ -850,6 +907,8 @@ def find_match_audio(path, capture_feats, t0=None, t1=None, progress=None, centr
     seg0 = t0
     while seg0 < t1:
         seg1 = min(seg0 + CHUNK_S, t1)
+        if seg1 == t1 and seg1 - seg0 < CHUNK_S and t1 - t0 > CHUNK_S:
+            seg0 = max(t0, t1 - CHUNK_S)
         if seg1 - seg0 >= 4.0:
             progress(f"Listening through {int(seg0) // 60}:{int(seg0) % 60:02d}"
                      f" - {int(seg1) // 60}:{int(seg1) % 60:02d}...")

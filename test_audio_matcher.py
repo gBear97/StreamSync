@@ -77,7 +77,11 @@ def render_clip(path):
 
 
 def main():
-    tmp = tempfile.mkdtemp()
+    with tempfile.TemporaryDirectory() as tmp:
+        _run_all(tmp)
+
+
+def _run_all(tmp):
     clip = os.path.join(tmp, "clip.m4a")
     print("rendering synthetic film-audio clip...")
     render_clip(clip)
@@ -151,6 +155,7 @@ def main():
     dts_core(tmp, clip, feats)
     chunk_boundary(clip)
     long_film_retries()
+    regressions(tmp, clip)
     print("AUDIO MATCHER TEST PASSED")
 
 
@@ -617,6 +622,156 @@ def long_film_retries():
          audio_matcher.features, audio_matcher._score_curve) = saved
         audio_matcher._cache.clear()
 
+
+
+def regressions(tmp, clip):
+    """Regression coverage for refine_match near t=0, silent _note_level,
+    short final chunk anchoring, wide paused film_presence quiet checks,
+    prep_capture skipping, hop-quantization residual, mod-4 truncation, and
+    ffmpeg timeout handling."""
+    import math
+
+    rng = np.random.default_rng(42)
+    _, start = matcher.probe(clip)
+
+    # A13: refine_match near t = 0 (< REFINE_SEARCH) must not go negative or bias
+    truth0 = 0.05
+    rec0 = audio_matcher.decode_audio(clip, start + truth0, CAPTURE_S)
+    voice0 = np.convolve(rng.standard_normal(rec0.size), np.hamming(65), "same")
+    voice0 *= 0.8 * np.sqrt((rec0 * rec0).mean()) / (np.sqrt((voice0 * voice0).mean()) + 1e-12)
+    rec0_48 = audio_matcher.resample(rec0 + voice0.astype(np.float32), SR, 48000)
+    for off in (0.01, -0.01, 0.0):
+        fine = audio_matcher.refine_match(rec0_48, 48000, clip, truth0 + off)
+        assert fine is not None and math.isfinite(fine) and fine > 0.0, (off, fine)
+        err_ms = (fine - truth0) * 1000.0
+        assert abs(err_ms) < 0.6, f"refine near t=0 ({off:+.3f}s) off by {err_ms:+.2f} ms"
+    # Flat correlation plateau: refine_match must return finite or None, never NaN
+    pulse_ref = np.zeros(int(6 * SR), dtype=np.float32)
+    pulse_ref[int(2.0 * SR):int(2.0 * SR) + 300] = 0.6
+    plateau_wav = os.path.join(tmp, "plateau.wav")
+    with wave.open(plateau_wav, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(SR)
+        f.writeframes((pulse_ref * 32767).astype(np.int16).tobytes())
+    pulse_cap = np.zeros(int(4 * SR), dtype=np.float32)
+    pulse_cap[int(1.0 * SR):int(1.0 * SR) + 100] = 0.6
+    res_p = audio_matcher.refine_match(pulse_cap, SR, plateau_wav, 1.0)
+    assert res_p is None or math.isfinite(res_p), f"flat plateau returned {res_p!r}"
+    print("refine_match: accurate near t=0 (< REFINE_SEARCH), finite on flat plateau")
+
+    # A14: digitally silent block must NOT poison typical_level() to -200 dB
+    silent_wav = os.path.join(tmp, "all_silent.wav")
+    with wave.open(silent_wav, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(SR)
+        f.writeframes(np.zeros(int(10 * SR), dtype=np.int16).tobytes())
+    audio_matcher.film_block(silent_wav, 0.0)
+    assert audio_matcher.typical_level(silent_wav) is None, \
+        f"silent block poisoned typical_level: {audio_matcher.typical_level(silent_wav)}"
+    noise_cap = (0.1 * rng.standard_normal(int(0.6 * 48000))).astype(np.float32)
+    p = audio_matcher.film_presence(silent_wav, noise_cap, 48000, 3.0)
+    assert p.state == "quiet", f"all-silent film should be quiet, got {p}"
+    print("_note_level: all-silent block leaves typical_level unset; film_presence returns quiet")
+
+    # Short final chunk: anchors back to [t1 - CHUNK_S, t1] so captures near EOF keep full z
+    saved_chunk = audio_matcher.CHUNK_S
+    audio_matcher.CHUNK_S = 60.0
+    try:
+        audio_matcher._cache.clear()
+        truth_end = 42.5
+        c_end = audio_matcher.decode_audio(clip, start + truth_end, 18.0)
+        n_end = np.convolve(rng.standard_normal(c_end.size), np.hamming(65), "same")
+        n_end *= 1.0 * np.sqrt((c_end * c_end).mean()) / (np.sqrt((n_end * n_end).mean()) + 1e-12)
+        feats_end = audio_matcher.prep_capture((c_end + n_end).astype(np.float32), SR)
+        t_end, sc_end, z_end = audio_matcher.find_match_audio(clip, feats_end, 0.0, 62.0)
+        assert abs(t_end - truth_end) < 0.12, (t_end, truth_end)
+        assert sc_end >= audio_matcher.SCORE_OK and z_end >= audio_matcher.Z_OK, (sc_end, z_end)
+        print(f"short final chunk: matched {t_end:.2f} s near EOF (z {z_end:.1f})")
+    finally:
+        audio_matcher.CHUNK_S = saved_chunk
+        audio_matcher._cache.clear()
+
+    # Wide paused film_presence: silent slice at `at` does NOT blind a wider search window;
+    # prep_capture is skipped on quiet / silent / precomputed feats; hop residual is eliminated.
+    hole_x = (0.3 * rng.standard_normal(int(35 * SR))).astype(np.float32)
+    # Give it temporal structure so NCC peak stands clear
+    seg = int(0.15 * SR)
+    tt = np.arange(seg) / SR
+    for s in range(hole_x.size // seg):
+        f1, f2 = np.exp(rng.uniform(np.log(180.0), np.log(4000.0), size=2))
+        hole_x[s * seg:(s + 1) * seg] *= 0.4
+        hole_x[s * seg:(s + 1) * seg] += (0.25 * (np.sin(2 * np.pi * f1 * tt)
+                                                  + np.sin(2 * np.pi * f2 * tt))).astype(np.float32)
+    hole_x[int(15.0 * SR):int(16.0 * SR)] = 0.0
+    hole_wav = os.path.join(tmp, "hole.wav")
+    with wave.open(hole_wav, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(SR)
+        f.writeframes((np.clip(hole_x, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
+    cap_after = audio_matcher.resample(hole_x[int(16.3 * SR):int(16.9 * SR)], SR, 48000)
+    p_narrow = audio_matcher.film_presence(hole_wav, cap_after, 48000, 15.1)
+    assert p_narrow.state == "quiet", f"narrow look inside hole should be quiet: {p_narrow}"
+    p_wide = audio_matcher.film_presence(hole_wav, cap_after, 48000, 15.1, lo=-2.6, hi=2.0)
+    assert p_wide.state == "heard" and abs((15.1 + p_wide.shift) - 16.3) < 0.03, p_wide
+
+    # prep_capture skipped on quiet, digital silence, and precomputed feats
+    real_prep = audio_matcher.prep_capture
+    prep_calls = [0]
+
+    def counted_prep(samples, sr):
+        prep_calls[0] += 1
+        return real_prep(samples, sr)
+
+    audio_matcher.prep_capture = counted_prep
+    try:
+        p_q = audio_matcher.film_presence(hole_wav, cap_after, 48000, 15.1)
+        assert p_q.state == "quiet" and prep_calls[0] == 0, (p_q, prep_calls)
+        p_z = audio_matcher.film_presence(hole_wav, np.zeros_like(cap_after), 48000, 10.0)
+        assert p_z.state == "missing" and p_z.shift is None and prep_calls[0] == 0, (p_z, prep_calls)
+        feats_pre = real_prep(cap_after, 48000)
+        p_pre = audio_matcher.film_presence(hole_wav, cap_after, 48000, 16.3, feats=feats_pre)
+        assert prep_calls[0] == 0, f"prep_capture called despite feats=: {prep_calls}"
+        p_raw = audio_matcher.film_presence(hole_wav, cap_after, 48000, 16.3)
+        assert prep_calls[0] == 1 and p_pre == p_raw, (prep_calls, p_pre, p_raw)
+    finally:
+        audio_matcher.prep_capture = real_prep
+
+    # Hop-quantization residual: sub-hop shifts in `at` must cancel out in `at + shift`
+    at_vals = [16.300 + k * 0.003 for k in range(6)]
+    places = [a + audio_matcher.film_presence(hole_wav, cap_after, 48000, a).shift for a in at_vals]
+    assert max(places) - min(places) < 0.002, f"hop rounding bias leaked into at+shift: {places}"
+    print("film_presence: wide paused look sees past local quiet slice; prep_capture skipped "
+          "when unused; sub-hop residual eliminated")
+
+    # Mod-4 alignment & subprocess timeout -> MatchError
+    real_run = audio_matcher.subprocess.run
+    real_probe_run = matcher.subprocess.run
+    try:
+        odd_bytes = b"\x00\x00\x80\x3f" * 10 + b"\xde\xad"  # 42 bytes
+        audio_matcher.subprocess.run = lambda *a, **kw: type(
+            "R", (), {"returncode": 0, "stdout": odd_bytes, "stderr": b""})()
+        out = audio_matcher._decode("unused.mkv", 0.0, 1.0, SR, ())
+        assert out.size == 10 and np.allclose(out, 1.0), out
+
+        def boom(*a, **kw):
+            raise subprocess.TimeoutExpired(["ffmpeg"], 1)
+
+        audio_matcher.subprocess.run = boom
+        matcher.subprocess.run = boom
+        for label, fn in (("audio _decode", lambda: audio_matcher._decode("x", 0.0, 1.0, SR, ())),
+                          ("matcher probe", lambda: matcher.probe("x"))):
+            try:
+                fn()
+                raise AssertionError(f"{label} did not convert TimeoutExpired to MatchError")
+            except matcher.MatchError:
+                pass
+        print("ffmpeg: non-mod-4 stdout truncated safely; timeouts become MatchError")
+    finally:
+        audio_matcher.subprocess.run = real_run
+        matcher.subprocess.run = real_probe_run
 
 if __name__ == "__main__":
     main()

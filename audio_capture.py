@@ -28,6 +28,7 @@ was already captured instead of waiting for more.
 
 import collections
 import json
+import math
 import os
 import platform
 import struct
@@ -230,6 +231,8 @@ class SystemAudioRecorder:
         self.rate = float(samplerate)
         self.hello = None
         self._changed = False     # sstap said the sound output changed
+        self._aborted = False     # abort() called (possibly before Popen)
+        self._abort_lock = threading.Lock()
         self._next_t = None       # resampling: when the next sample falls
         self._prev = None         # (time, value) of the last input sample
 
@@ -245,16 +248,23 @@ class SystemAudioRecorder:
         if not self.cmd or not self.cmd[0]:
             raise RuntimeError(system_audio_problem()
                                or "StreamSync's recorder for this Mac's sound is missing.")
-        self.proc = subprocess.Popen(
-            self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        while True:
-            kind, rec = self._read()
-            if kind == "json":
-                if rec.get("type") == "hello":
-                    self._take_hello(rec)
-                    return
-                self._note(rec)
+        with self._abort_lock:
+            if self._aborted:
+                raise RuntimeError("Audio capture stopped.")
+            self.proc = subprocess.Popen(
+                self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+        try:
+            while True:
+                kind, rec = self._read()
+                if kind == "json":
+                    if rec.get("type") == "hello":
+                        self._take_hello(rec)
+                        return
+                    self._note(rec)
+        except BaseException:
+            self.abort()
+            raise
 
     def _take_hello(self, h):
         self.hello = h
@@ -268,50 +278,67 @@ class SystemAudioRecorder:
 
     def abort(self):
         """Stop sstap: closing its stdin is its cue; then make sure."""
-        p = self.proc
+        with self._abort_lock:
+            self._aborted = True
+            p, self.proc = self.proc, None
         if p is None:
             return
         try:
-            p.stdin.close()
+            if p.stdin is not None:
+                p.stdin.close()
         except Exception:
             pass
         try:
             p.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait(timeout=1.0)
+            try:
+                p.kill()
+                p.wait(timeout=1.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            if p.stdout is not None:
+                p.stdout.close()
         except Exception:
             pass
 
     # ------------------------------------------------------------ records
 
-    def _exact(self, n):
+    def _exact(self, p, n):
+        if p is None or p.stdout is None:
+            raise EOFError
         buf = b""
         while len(buf) < n:
-            chunk = self.proc.stdout.read(n - len(buf))
+            try:
+                chunk = p.stdout.read(n - len(buf))
+            except (ValueError, OSError):
+                raise EOFError
             if not chunk:
                 raise EOFError
             buf += chunk
         return buf
 
     def _read(self):
-        """The next record: ("json", dict) or ("audio", (source, host
-        time, samples)). The end of sstap's output raises."""
+        """The next record: ("json", dict) or ("audio", (source, host,
+        now, flags, samples)). The end of sstap's output raises."""
+        p = self.proc
         try:
-            magic = self._exact(4)
+            magic = self._exact(p, 4)
             if magic == b"SSJ1":
-                (n,) = struct.unpack("<I", self._exact(4))
-                return "json", json.loads(self._exact(n))
+                (n,) = struct.unpack("<I", self._exact(p, 4))
+                return "json", json.loads(self._exact(p, n))
             if magic == b"SSA1":
-                source, host, _st, _now, n, _flags = struct.unpack(
-                    "<IdddII", self._exact(36))
-                return "audio", (source, host,
-                                 np.frombuffer(self._exact(4 * n), dtype="<f4"))
+                source, host, _st, now, n, flags = struct.unpack(
+                    "<IdddII", self._exact(p, 36))
+                return "audio", (source, host, now, flags,
+                                 np.frombuffer(self._exact(p, 4 * n), dtype="<f4"))
         except EOFError:
             if self._changed:
                 raise RuntimeError("The sound output changed - StreamSync "
                                    "listens again from the next sync.")
-            code = self.proc.poll() if self.proc else None
+            code = p.poll() if p is not None else None
             raise RuntimeError("The recorder for this Mac's sound stopped"
                                + (f" (exit {code})." if code is not None else "."))
         raise RuntimeError(f"The recorder for this Mac's sound sent something "
@@ -335,10 +362,17 @@ class SystemAudioRecorder:
             if kind == "json":
                 self._note(rec)
                 continue
-            source, host, data = rec
+            source, host, now, flags, data = rec
             if source != 0 or data.size == 0:
                 continue                  # a --compare source, or nothing
-            t0 = host + self.latency
+            if ((flags & 1) and host > 0.0 and math.isfinite(host)
+                    and (now <= 0.0 or (math.isfinite(now) and abs(host - now) < 5.0))):
+                t_cap = host
+            elif now > 0.0 and math.isfinite(now):
+                t_cap = now
+            else:
+                t_cap = time.perf_counter()
+            t0 = t_cap + self.latency
             data = data.astype(np.float32)
             if self.rate != self.sr:
                 data, t0 = self._resample(data, t0)
@@ -581,7 +615,9 @@ class AudioMonitor:
         self._first = 0                      # oldest frame still buffered
         self._cond = threading.Condition()
         self._thread = None
+        self._run_id = 0
         self._stop = False
+        self._active = False
         self._error = None
         self._hint = None
         self._rec = None
@@ -591,34 +627,51 @@ class AudioMonitor:
     # ------------------------------------------------------- lifecycle
 
     def running(self):
-        return self._thread is not None and self._thread.is_alive()
+        with self._cond:
+            return self._active and self._thread is not None and self._thread.is_alive()
+
+    _JOIN_TIMEOUT = 2.0
 
     def start(self):
         with self._cond:
-            if self.running():
+            if self._active and self._thread is not None and self._thread.is_alive():
                 return
+            old = self._thread
+        if old is not None and old is not threading.current_thread() and old.is_alive():
+            old.join(timeout=self._JOIN_TIMEOUT)
+        with self._cond:
+            if self._active and self._thread is not None and self._thread.is_alive():
+                return
+            self._run_id += 1
+            run_id = self._run_id
             self._stop = False
+            self._active = True
             self._error = None
             self._blocks.clear()
             self._live_at = None
             self._first = self._total   # frames keep counting, so a mark()
             self._last_use = time.monotonic()  # from before stays valid
-            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._rec = None
+            self._thread = threading.Thread(target=self._run, args=(run_id,), daemon=True)
             self._thread.start()
 
     def stop(self):
         with self._cond:
             self._stop = True
+            self._active = False
+            self._run_id += 1
+            rec = self._rec
+            self._rec = None
+            t = self._thread
             self._cond.notify_all()
-        abort = getattr(self._rec, "abort", None)
+        abort = getattr(rec, "abort", None)
         if abort is not None:       # a helper process: do not wait on it
             try:
                 abort()
             except Exception:
                 pass
-        t = self._thread
         if t is not None and t is not threading.current_thread():
-            t.join(timeout=2.0)
+            t.join(timeout=self._JOIN_TIMEOUT)
 
     def _open(self):
         if self._source is not None:
@@ -626,18 +679,28 @@ class AudioMonitor:
         mic, hint = _open_source(self.kind, self.name)
         return mic.recorder(samplerate=self.sr), hint
 
-    def _run(self):
+    def _run(self, run_id):
         block = max(1, int(round(BLOCK_S * self.sr)))
+        rec_ctx = None
         try:
-            rec_ctx, self._hint = self._open()
-            self._rec = rec_ctx
+            with self._cond:
+                if self._stop or self._run_id != run_id:
+                    return
+            rec_ctx, hint = self._open()
+            with self._cond:
+                if self._stop or self._run_id != run_id:
+                    return
+                self._hint = hint
+                self._rec = rec_ctx
             with rec_ctx as rec:
                 stamped = getattr(rec, "record_stamped", None)
                 while True:
                     with self._cond:
-                        if self._stop:
+                        if self._stop or self._run_id != run_id:
                             return
                         if time.monotonic() - self._last_use > self.idle_timeout:
+                            self._active = False
+                            self._cond.notify_all()
                             return
                     if stamped is not None:
                         data, t = stamped(block)
@@ -650,6 +713,8 @@ class AudioMonitor:
                     if data.size == 0:
                         continue
                     with self._cond:
+                        if self._stop or self._run_id != run_id:
+                            return
                         if self._live_at is None:
                             self._live_at = time.monotonic()
                         self._total += data.size
@@ -662,9 +727,16 @@ class AudioMonitor:
                         self._cond.notify_all()
         except Exception as e:  # device vanished, permission denied, ...
             with self._cond:
-                if not self._stop:
+                if self._run_id == run_id and not self._stop:
                     self._error = e
-                self._cond.notify_all()
+                    self._cond.notify_all()
+        finally:
+            with self._cond:
+                if self._run_id == run_id:
+                    if self._rec is rec_ctx:
+                        self._rec = None
+                    self._active = False
+                    self._cond.notify_all()
 
     def _hint_text(self, default, problem):
         hint = self._hint
@@ -719,7 +791,8 @@ class AudioMonitor:
         with self._cond:
             self._last_use = time.monotonic()
             while self._total <= frame:
-                if self._error is not None or time.monotonic() > deadline:
+                if (self._error is not None or self._stop or not self._active
+                        or time.monotonic() > deadline):
                     return False
                 self._cond.wait(0.25)
             return True
@@ -728,7 +801,7 @@ class AudioMonitor:
         best = None
         horizon = frame + int(STAMP_SPAN * self.sr)
         for end, t, _ in self._blocks:
-            if end < frame:
+            if end <= frame:
                 continue
             if end > horizon and best is not None:
                 break
@@ -765,31 +838,45 @@ class AudioMonitor:
         strict = timeout is not None
         timeout = seconds + 5.0 if timeout is None else timeout
         called = time.monotonic()
-        with self._cond:
-            self._last_use = time.monotonic()
-            while True:
-                if self._error is not None:
-                    raise RuntimeError(f"Audio capture failed: {self._error}")
-                if start is None:
-                    lo = max(self._first, self._total - need)
-                else:
-                    lo = max(start, self._first)
-                if self._total - lo >= need:
+        restarted = False
+        while True:
+            need_restart = False
+            with self._cond:
+                self._last_use = time.monotonic()
+                while True:
+                    if self._error is not None:
+                        raise RuntimeError(f"Audio capture failed: {self._error}")
+                    if start is None:
+                        lo = max(self._first, self._total - need)
+                    else:
+                        lo = max(start, self._first)
+                    if self._total - lo >= need:
+                        break
+                    if self._stop:
+                        raise RuntimeError("Audio capture stopped.")
+                    if not self._active:
+                        if not restarted:
+                            need_restart = True
+                            break
+                        raise RuntimeError("Audio capture stopped.")
+                    if strict or (self._live_at is not None and self._live_at <= called):
+                        deadline = called + timeout
+                    elif self._live_at is not None:     # it started during this wait
+                        deadline = self._live_at + timeout
+                    else:                               # still starting
+                        deadline = called + max(timeout, OPEN_TIMEOUT)
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise RuntimeError(
+                            "No audio arrived from the capture device in time.")
+                    self._cond.wait(min(left, 0.25))
+                if not need_restart:
+                    data = self._slice(lo, lo + need)
+                    t0 = self._stamp(lo)
+                    t1 = self._stamp(lo + need - 1)
                     break
-                if strict or (self._live_at is not None and self._live_at <= called):
-                    deadline = called + timeout
-                elif self._live_at is not None:     # it started during this wait
-                    deadline = self._live_at + timeout
-                else:                               # still starting
-                    deadline = called + max(timeout, OPEN_TIMEOUT)
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise RuntimeError(
-                        "No audio arrived from the capture device in time.")
-                self._cond.wait(min(left, 0.25))
-            data = self._slice(lo, lo + need)
-            t0 = self._stamp(lo)
-            t1 = self._stamp(lo + need - 1)
+            restarted = True
+            self.start()
         if t0 is None:
             raise RuntimeError("Audio capture could not be timed.")
         # Delivery stalls (WASAPI loopback sends nothing while nothing

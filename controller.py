@@ -33,7 +33,9 @@ It talks to the shell only through the event queue, with
 import collections
 import json
 import math
+import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -219,6 +221,8 @@ WATCH_DISP_MAX = 3.0       # sound found within this of the film's place, yet no
 WATCH_DISP_TOL = 0.5       # ...(further than this: looks reach 0.4 s), may be displaced sound;
 WATCH_DISP_EVERY = 2.0     # looked for at most this often, while looks miss the film,
 WATCH_DISP_LAPSE = 45.0    # ...and forgotten once not heard there for this long
+WATCH_DISP_CLEAR_LOOKS = 15  # consecutive clear own-place looks that clear stale _disp (~1.5 s)
+WATCH_DISP_ACTIVE = 2.0    # s: _disp seen within this of a stop counts as active on resume
 WATCH_LINE_LOOKS = 4       # the film is on the stream's time while this many looks
 WATCH_LINE_KEEP = 60.0     # ...in the last this many seconds heard it at its own place,
 WATCH_LINE_SINCE = 180.0   # ...and it has played this long since it was last put where its sound is
@@ -344,7 +348,10 @@ def parse_time(text):
         raise ValueError(f"Cannot parse time '{text}' (use h:mm:ss, m:ss or seconds)")
     total = 0.0
     for p in parts:
-        total = total * 60 + float(p)
+        val = float(p)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"Cannot parse time '{text}' (use h:mm:ss, m:ss or seconds)")
+        total = total * 60 + val
     return total
 
 
@@ -462,6 +469,9 @@ class SyncController:
         self._line = collections.deque()
         self._line_since = None
         self._disp = None
+        self._line_epoch = 0
+        self._own_heard_streak = 0
+        self._line_lock = threading.Lock()
         self._surveyed = None        # the film whose typical level was surveyed
         self._prefetching = False
         self.relay_url = "ws://localhost:8765"
@@ -477,12 +487,14 @@ class SyncController:
         self._monitor = None
         self._monitor_name = None
         self._lock = threading.Lock()
+        self._ext_load_lock = threading.Lock()
         self._busy = False
-        self._gen = 0                # bumped by every manual sync
+        self._gen = 0                # bumped by every manual sync, load, or player switch
+        self._load_gen = 0           # bumped only by film loads and player switches
         self._closing = False
         self._auto_thread = None
         self._watch_thread = None
-        self._now = time.monotonic   # tests substitute a simulated clock
+        self._now = time.perf_counter   # tests substitute a simulated clock
         # threads the watcher starts (a wide search, a prefetch); tests run
         # them in place
         self._spawn = lambda fn, *args: threading.Thread(
@@ -504,47 +516,82 @@ class SyncController:
         self.q.put(("status", text))
 
     def session_running(self):
-        return self.session is not None and not self.session.stop_flag.is_set()
+        sess = self.session
+        return sess is not None and not sess.stop_flag.is_set()
+
+    def _clear_line(self):
+        with self._line_lock:
+            self._line.clear()
+            self._line_since = None
+            self._disp = None
+            self._own_heard_streak = 0
+            self._line_epoch += 1
 
     def _loopback(self):
         """The shared, always-dated stream-audio monitor for the current
         device. Kept open between syncs so a sync can use audio already
         heard; it closes itself after two idle minutes."""
+        old = None
         with self._lock:
             if self._monitor is None or self._monitor_name != self.audio_device:
-                if self._monitor is not None:
-                    self._monitor.stop()
+                old = self._monitor
                 self._monitor = self._monitor_factory(self.audio_device)
                 self._monitor_name = self.audio_device
-            return self._monitor
+            mon = self._monitor
+        if old is not None:
+            old.stop()
+        return mon
 
     # ------------------------------------------------------------ players
 
     def load_file(self, path):
         """Load `path` into the active player. VLCError propagates for the
         embedded player; external loads report through the queue."""
-        self._lined_up = None          # a new film waits for its first sync
-        self._centre_count = None      # ...and is heard by its mix alone at first
-        self._line.clear()
-        self._line_since = None
-        self._disp = None
         if self.player is self.embedded:
             self.embedded.load(path)
-            # Named only once it holds: a load that raised used to leave
-            # video_path naming a film nothing held, so the shell showed it
-            # as open and Sync failed with "No video file loaded.".
-            self.video_path = path
-            self._embedded_path = path
+            # Named and reset only once it holds: a load that raised used to
+            # leave video_path naming a film nothing held, or wipe the old
+            # film's watcher/line state.
+            with self._lock:
+                self.video_path = path
+                self._embedded_path = path
+                self._lined_up = None          # a new film waits for its first sync
+                self._stream_heard = None
+                self._centre_count = None      # ...and is heard by its mix alone at first
+                self._gen += 1
+                self._load_gen += 1
+            self._clear_line()
             return
-        self.video_path = path
+        with self._lock:
+            self.video_path = path
+            self._lined_up = None
+            self._stream_heard = None
+            self._centre_count = None
+            self._gen += 1
+            self._load_gen += 1
+            load_gen = self._load_gen
+        self._clear_line()
         name = Path(path).name
 
         def spawn():
-            try:
-                self.external.load(path)
-                self._say(f"Loaded {name} in external VLC.")
-            except Exception as e:
-                self._say(f"External VLC: {e}")
+            with self._ext_load_lock:
+                if (self._closing or self.player is not self.external
+                        or self.video_path != path or self._load_gen != load_gen):
+                    return
+                try:
+                    self.external.load(path)
+                    if (self._closing or self.player is not self.external
+                            or self.video_path != path or self._load_gen != load_gen):
+                        try:
+                            self.external.pause()
+                        except Exception:
+                            pass
+                        return
+                    self._say(f"Loaded {name} in external VLC.")
+                except Exception as e:
+                    if (not self._closing and self.player is self.external
+                            and self.video_path == path and self._load_gen == load_gen):
+                        self._say(f"External VLC: {e}")
         threading.Thread(target=spawn, daemon=True).start()
 
     def use_external(self, mute):
@@ -556,22 +603,39 @@ class SyncController:
         except VLCError as e:
             return str(e)
         self.embedded.pause()
-        self.player = self.external
-        self._lined_up = None          # VLC starts where it starts: sync it
-        if self.video_path:
-            t = self.embedded.time()
+        with self._lock:
+            self.player = self.external
+            self._lined_up = None          # VLC starts where it starts: sync it
+            self._gen += 1
+            self._load_gen += 1
+            load_gen = self._load_gen
             path = self.video_path
+        if path:
+            t = self.embedded.time()
 
             def spawn():
-                try:
-                    self.external.load(path)
-                    if t:
-                        self.external.seek(t)
-                    self.external.set_mute(mute)
-                    self._say("Loaded in external VLC - use Sync/Resync to "
-                              "line it up. Use VLC's own menus for subtitles.")
-                except Exception as e:
-                    self._say(f"External VLC: {e}")
+                with self._ext_load_lock:
+                    if (self._closing or self.player is not self.external
+                            or self.video_path != path or self._load_gen != load_gen):
+                        return
+                    try:
+                        self.external.load(path)
+                        if (self._closing or self.player is not self.external
+                                or self.video_path != path or self._load_gen != load_gen):
+                            try:
+                                self.external.pause()
+                            except Exception:
+                                pass
+                            return
+                        if t:
+                            self.external.seek(t)
+                        self.external.set_mute(mute)
+                        self._say("Loaded in external VLC - use Sync/Resync to "
+                                  "line it up. Use VLC's own menus for subtitles.")
+                    except Exception as e:
+                        if (not self._closing and self.player is self.external
+                                and self._load_gen == load_gen):
+                            self._say(f"External VLC: {e}")
             self._say("Starting external VLC...")
             threading.Thread(target=spawn, daemon=True).start()
         return None
@@ -588,13 +652,17 @@ class SyncController:
         for the first sync, as it does when opened with this player active
         (libvlc ignores a seek before playback starts, so VLC's position
         cannot be carried over the way use_external carries this one's)."""
+        path = self.video_path
+        if path and self._embedded_path != path:
+            self.embedded.load(path)
+            self._embedded_path = path
         if self.external is not None:
             self.external.pause()
-        self.player = self.embedded
-        self._lined_up = None          # it sat paused while VLC played
-        if self.video_path and self._embedded_path != self.video_path:
-            self.embedded.load(self.video_path)
-            self._embedded_path = self.video_path
+        with self._lock:
+            self.player = self.embedded
+            self._lined_up = None          # it sat paused while VLC played
+            self._gen += 1
+            self._load_gen += 1
 
     def set_mute(self, mute):
         self.player.set_mute(mute)
@@ -613,9 +681,20 @@ class SyncController:
         return self.offset
 
     def reset_offset(self):
+        if isinstance(self.session, session.ViewerSession) and self.session_running():
+            delta = -self.session.offset
+            self.session.offset = 0.0
+            if abs(delta) >= 0.0005:
+                try:
+                    self.player.nudge(delta)
+                except Exception as e:
+                    diagnostics.log(f"offset: could not move the film {delta * 1000:+.0f} ms: {e}")
+            return
+        delta = -self.offset
         self.offset = 0.0
         if isinstance(self.session, session.ViewerSession):
             self.session.offset = 0.0
+        self._shift(delta)
 
     # ----------------------------------------------------------- placement
 
@@ -701,9 +780,15 @@ class SyncController:
     def search(self, a, b, mute=True):
         """Start a sync of the stretch a..b (None for the whole film) in
         the background."""
-        if not self._claim():
-            return False
-        args = (a, b, self.player, self.placement_offset(), mute)
+        with self._lock:
+            if self._busy:
+                return False
+            self._busy = True
+            self._gen += 1
+            gen = self._gen
+            path = self.video_path
+            player = self.player
+        args = (a, b, path, player, gen, self.placement_offset(), mute)
         threading.Thread(target=self._audio_worker, args=args,
                          daemon=True).start()
         return True
@@ -717,22 +802,32 @@ class SyncController:
         except Exception:
             return True
 
-    def _audio_worker(self, a, b, player, offset, mute):
+    def _audio_worker(self, a, b, path, player, gen, offset, mute):
+        stale = lambda: (self._closing or self._gen != gen or self.video_path != path
+                         or self.player is not player or self.session_running())
         try:
+            if stale():
+                return
             first = self._first_sync(player)
             mon = self._loopback()
             if not mon.running():
                 self._say(f"Listening to the stream ({AUDIO_SYNC_SECONDS:.0f} s)...")
             start = None
             for seconds in (AUDIO_SYNC_SECONDS,) + AUDIO_RETRY_SECONDS:
+                if stale():
+                    return
                 if start is not None:
                     self._say(f"Weak match - listening longer ({seconds:.0f} s)...")
                 # the first look uses audio already heard - usually no wait
                 # at all; longer looks extend that same recording
                 samples, sr, t0, start = mon.capture_span(seconds, start=start)
+                if stale():
+                    return
                 feats = audio_matcher.prep_capture(samples, sr)
                 match_t, score, z = audio_matcher.find_match_audio(
-                    self.video_path, feats, a, b, progress=self._say)
+                    path, feats, a, b, progress=self._say)
+                if stale():
+                    return
                 ok = trusted(score, z)
                 self._log("sync", "audio", a, b, match_t, score, z, seconds,
                           applied=ok or first, offset=offset)
@@ -741,16 +836,21 @@ class SyncController:
             apply = ok or first
             exact = False
             if ok:
-                match_t, exact = self._refine(samples, sr, match_t, "sync")
+                match_t, exact = self._refine(samples, sr, match_t, "sync", path=path)
+            if stale():
+                return
             if apply:
                 self._say("Seeking...")
                 player.sync_seek(match_t, t0, offset,
                                  waiting=lambda: self._say(self._opening_hint()))
-                self._lined_up = (self.video_path, player)
-                self._stream_heard = (self.video_path, match_t, t0) if ok else None
+                if stale():
+                    return
+                self._lined_up = (path, player)
+                self._stream_heard = (path, match_t, t0) if ok else None
+                self._line_break(t0, "a sync")
                 player.set_mute(mute)
                 self.q.put(("swap", False, "a sync moved the film"))
-                self._after_sync(self._gen, refine=ok and not exact)
+                self._after_sync(gen, path=path, player=player, refine=ok and not exact)
             msg = (f"Matched stream audio at {fmt_time(match_t)} "
                    f"(score {score:.1f}, peak z {z:.0f}).")
             if ok:
@@ -764,7 +864,8 @@ class SyncController:
             self.q.put(("synced", {"match": match_t, "at": t0, "trusted": ok,
                                    "applied": apply, "source": "sync"}))
         except Exception as e:
-            self._say(f"Sync failed: {e}")
+            if not stale():
+                self._say(f"Sync failed: {e}")
         finally:
             self._release()
 
@@ -792,13 +893,15 @@ class SyncController:
     def set_auto(self, enabled, interval):
         self.auto_enabled = bool(enabled)
         try:
+            if isinstance(interval, bool):
+                raise ValueError
             self.auto_interval = max(10, int(interval))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             self.auto_interval = 30
         if self.auto_enabled:
             self._say(f"Auto re-sync on: checking every {self.auto_interval} s.")
 
-    def _auto_probe(self, lo, hi):
+    def _auto_probe(self, path, lo, hi):
         """One listen+match attempt: (t, score, z, t0) when confident, else
         None. A weak first look gets one longer look before it counts as a
         miss, so a quiet line of dialogue is not mistaken for a pause.
@@ -808,6 +911,7 @@ class SyncController:
         stream and be waited on forever."""
         mon = self._loopback()
         start = mon.mark()
+        centre = self._centre_on()
         for seconds in (AUTO_RECORD_SECONDS, AUTO_RETRY_SECONDS):
             try:
                 samples, sr, t0 = mon.capture(seconds, start=start)
@@ -815,7 +919,7 @@ class SyncController:
             except RuntimeError:    # heard nothing usable: a miss
                 return None
             t, score, z = audio_matcher.find_match_audio(
-                self.video_path, feats, lo, hi)
+                path, feats, lo, hi, centre=centre)
             if trusted(score, z):
                 return t, score, z, t0
         return None
@@ -830,17 +934,21 @@ class SyncController:
         film. Split out of the loop so tests can drive it without threads
         or sleeps.
         """
+        path = self.video_path
         player = self.player
         gen = self._gen
-        if not player.is_playing():
+        was_auto = self.auto_enabled
+        if not path or not player.is_playing():
             return 5
         clk = player.clock()
         if clk is None:
             return 5
         off = self.placement_offset()
         here = clk[0] - off               # where the stream should be
-        hit = self._auto_probe(here - 45, here + 50)
-        if hit and not self._stale(gen):
+        hit = self._auto_probe(path, here - 45, here + 50)
+        stale = lambda: (self._stale(gen, path, player)
+                         or (was_auto and not self.auto_enabled))
+        if hit and not stale():
             t, score, z, t0 = hit
             state["failures"] = 0
             # the player is meant to sit at stream + offset
@@ -862,6 +970,8 @@ class SyncController:
             self._log("auto", "audio", here - 45, here + 50, t, score, z,
                       AUTO_RECORD_SECONDS, drift=drift, offset=off,
                       applied=drift is not None and abs(drift) > DRIFT_TOLERANCE)
+            if stale():
+                return 1
             if drift is not None and abs(drift) > DRIFT_TOLERANCE:
                 player.sync_seek(t, t0, off)
                 if abs(drift) > WATCH_DISP_TOL:
@@ -874,26 +984,26 @@ class SyncController:
                 # not. (drift is None when the player's position at that
                 # moment could not be read - it paused, or its clock had
                 # not settled - so nothing was checked.)
-                self._lined_up = (self.video_path, player)
-                self._stream_heard = (self.video_path, t, t0)
+                self._lined_up = (path, player)
+                self._stream_heard = (path, t, t0)
                 self.q.put(("synced", {"match": t, "at": t0, "trusted": True,
                                        "applied": abs(drift) > DRIFT_TOLERANCE,
                                        "source": "auto"}))
             return self.auto_interval
         if hit:
-            return 1     # a manual sync or a session overtook this one
+            return 1     # a manual sync, load, switch or session overtook this one
         state["failures"] += 1
         self._log("auto", "audio", here - 45, here + 50, None, None, None,
                   AUTO_RETRY_SECONDS, failures=state["failures"])
         return 10
 
-    def _stale(self, gen):
-        """A manual sync started (or is running) since `gen` was read - its
-        result wins over whatever auto mode found. So does a watch party
-        that took the playhead while auto mode was listening: the loop
-        only checks for one between passes, and a pass listens for up to
-        8 s, matching after each look, before it acts."""
-        return self._busy or self._gen != gen or self.session_running()
+    def _stale(self, gen, path=None, player=None):
+        """A manual sync, film load, player switch or watch party overtook
+        the snapshot `(gen, path, player)` while auto mode was listening."""
+        return (self._busy or self._closing or self._gen != gen
+                or self.session_running()
+                or (path is not None and self.video_path != path)
+                or (player is not None and self.player is not player))
 
     def _auto_failed(self, state, e):
         """A pass that raised `e`; returns seconds until the next. The same
@@ -929,6 +1039,7 @@ class SyncController:
     def _auto_loop(self):
         state = {"failures": 0, "fail_sig": None, "fail_n": 0}
         next_at = 0.0
+        last_began = None
         while not self._closing:
             time.sleep(0.5)
             if (not self.auto_enabled or self._busy or not self.video_path
@@ -936,18 +1047,24 @@ class SyncController:
                 # standing aside ends a failure streak: a user retrying
                 # (or re-ticking Auto) gets the full tries again
                 state.update(failures=0, fail_sig=None, fail_n=0)
+                next_at = 0.0
+                last_began = None
                 continue
-            if time.monotonic() < next_at:
+            due = next_at if last_began is None else min(next_at, last_began + self.auto_interval)
+            if time.monotonic() < due:
                 continue
             # a pass is timed from its start: "every 30 s" is every 30 s.
             # A failure backs off from when it failed
             began = time.monotonic()
             try:
-                next_at = began + self.auto_step(state)
+                wait = self.auto_step(state)
             except Exception as e:
+                last_began = None
                 next_at = time.monotonic() + self._auto_failed(state, e)
             else:
                 state.update(fail_sig=None, fail_n=0)   # a clean check
+                last_began = began
+                next_at = began + wait
 
     # ------------------------------------------------ pause with the stream
     #
@@ -990,50 +1107,64 @@ class SyncController:
         """Into `mode`, with every streak over. The token moves on, so a
         wide search still running for the last pause finds nothing."""
         state.update(mode=mode, missing=0, not_heard=0, cand=None, far_hit=None,
-                     token=state["token"] + 1, swap_at=None)
+                     cont=None, token=state["token"] + 1, swap_at=None)
         state["drift"] = []
 
     def _watch_idle(self, state, why):
         if state["mode"] != "idle":
             self._watch_reset(state, "idle")
             state["heard"] = None
-            self._line.clear()           # lined up afresh by whatever comes next
-            self._line_since = None
-            self._disp = None
+            self._clear_line()           # lined up afresh by whatever comes next
         self._watch_show(state, why)
         return 0.25
+
+    def _watch_stale(self, path, player, gen):
+        return (self._closing or not self.watch_enabled or self._busy
+                or self.session_running() or self._gen != gen
+                or self.video_path != path or self.player is not player
+                or self._lined_up != (path, player))
 
     def watch_step(self, state):
         """One look of Pause with the stream; returns seconds until the
         next. `state` is watch_state()'s, carried across looks. Split out
         of the loop so tests can drive it without threads or sleeps."""
+        if self._closing:
+            return 0.25
+        path = self.video_path
         player = self.player
+        gen = self._gen
         if not self.watch_enabled:
             return self._watch_idle(state, "off")
-        if not self.video_path:
+        if not path:
             return self._watch_idle(state, "nofilm")
         if self.session_running():
             return self._watch_idle(state, "party")     # the session owns the playhead
         if self._busy:
             # a manual sync is deciding. A pause the watcher made stays its
             # own meanwhile: a sync that is not applied leaves the film
-            # paused, and nobody else would play it when the stream returns
+            # paused, and nobody else would play it when the stream returns.
+            # Discard any pre-sync far_hit so a stale search never fires after.
             if state["mode"] == "paused":
+                state["far_hit"] = None
+                state["token"] += 1
                 self._watch_show(state, "sync")
                 return 0.25
             return self._watch_idle(state, "sync")
-        if self._lined_up != (self.video_path, player):
+        if self._lined_up != (path, player):
             return self._watch_idle(state, "needsync")
         if state["mode"] == "paused":
             if not player.is_playing():
-                state["gen"] = self._gen   # a sync came and went without playing it
+                if state.get("gen") != gen:
+                    state["gen"] = gen     # a sync came and went without playing it
+                    state["far_hit"] = None
+                    state["token"] += 1
                 self._watch_show(state, "paused")
-                return self._watch_paused(state)
+                return self._watch_paused(state, path, player, gen)
             # played meanwhile: a sync lines the film up afresh; anyone
             # else - the user - is obeyed until the film is heard again.
             # Either way the film is where that put it, not where the
             # stream's own time would have it
-            synced = self._gen != state["gen"]
+            synced = gen != state.get("gen")
             self._line_break(self._now(), "a sync" if synced else "played by hand")
             if synced:
                 self._watch_reset(state, "playing")
@@ -1041,19 +1172,33 @@ class SyncController:
                 self._watch_reset(state, "override")
                 diagnostics.log("watch: played by hand while the stream was paused - "
                                 "following again once the film is heard")
+            state["gen"] = gen
             return WATCH_TICK
         if state["mode"] == "idle":
             self._watch_reset(state, "playing")
+            state["gen"] = gen
             heard = self._stream_heard
-            if heard is not None and heard[0] == self.video_path:
+            if heard is not None and heard[0] == path:
                 state["heard"] = heard[1:]
             self._watch_survey()
+        elif state.get("gen") != gen:
+            # a fast sync completed between watcher ticks
+            state["gen"] = gen
+            state["missing"] = state["not_heard"] = 0
+            state["drift"] = []
+            heard = self._stream_heard
+            if heard is not None and heard[0] == path:
+                state["heard"] = heard[1:]
+            if state["mode"] == "override":
+                state["mode"] = "playing"
         if not player.is_playing():
             # paused by the user (or the film ended): theirs to play again
             state["missing"] = state["not_heard"] = 0
+            if state["shown"] != "byhand":
+                self._line_break(self._now(), "paused by hand")
             self._watch_show(state, "byhand")
             return 0.25
-        return self._watch_playing(state)
+        return self._watch_playing(state, path, player, gen)
 
     def _watch_capture(self, state):
         """The stream's last WATCH_LOOK seconds as (samples, sr, t0), or
@@ -1071,8 +1216,7 @@ class SyncController:
         state["fails"] = 0
         return samples, sr, t0
 
-    def _watch_playing(self, state):
-        player = self.player
+    def _watch_playing(self, state, path, player, gen):
         # While a sync's or a resume's corrections still move the film (a
         # seek, then a trim: 2 to 5 s), the stream is still listened to,
         # against the line the film is heading for - where the stream was
@@ -1087,7 +1231,7 @@ class SyncController:
         # used to carry it through.
         settling = getattr(player, "settling", lambda: False)()
         cap = self._watch_capture(state)
-        if cap is None:
+        if cap is None or self._watch_stale(path, player, gen):
             return WATCH_TICK
         samples, sr, t0 = cap
         if settling:
@@ -1098,15 +1242,18 @@ class SyncController:
             return WATCH_TICK            # its clock has not settled since a seek
         at = pos - self.placement_offset()      # where the stream should be at t0
         rule = WATCH_RULES[self.watch_rule]
-        p = audio_matcher.film_presence(self.video_path, samples, sr, at,
+        p = audio_matcher.film_presence(path, samples, sr, at,
                                         heard=rule["heard"], missing=rule["missing"])
-        p = self._centre_look(p, rule)
+        if self._watch_stale(path, player, gen):
+            return WATCH_TICK
+        p = self._centre_look(p, rule, path=path)
         if state["mode"] == "override":
             # the film heard again ends an override: a resume in all but
             # name, judged as resume looks are, by the mix alone
             p = audio_matcher.mix_only(p, rule["heard"], rule["missing"])
-        self._watch_prefetch(at)
+        self._watch_prefetch(at, path=path)
         if settling and not _silent(p):
+            state["missing"] = state["not_heard"] = 0
             return WATCH_TICK
         if p.state == "quiet":
             state["missing"] = state["not_heard"] = 0
@@ -1122,23 +1269,29 @@ class SyncController:
         if p.state == "heard":
             state["missing"] = state["not_heard"] = 0
             state["heard"] = (at + p.shift, t0)
-            line = self._line
-            line.append(t0)                  # heard at its own place (WATCH_LINE_LOOKS)
-            while t0 - line[0] > WATCH_LINE_KEEP:
-                line.popleft()
-            if self._line_since is None:
-                self._line_since = t0        # ...for the first time since it was put there
+            with self._line_lock:
+                line = self._line
+                line.append(t0)              # heard at its own place (WATCH_LINE_LOOKS)
+                while line and t0 - line[0] > WATCH_LINE_KEEP:
+                    line.popleft()
+                if self._line_since is None:
+                    self._line_since = t0    # ...for the first time since it was put there
+                self._own_heard_streak += 1
+                if self._own_heard_streak >= WATCH_DISP_CLEAR_LOOKS:
+                    self._disp = None
             if state["mode"] == "override":
                 state["mode"] = "playing"
                 diagnostics.log("watch: the film is heard again - following the stream's pauses")
             self._watch_show(state, "heard")
-            self._watch_drift(state, p, at, t0)
+            self._watch_drift(state, p, at, t0, path, player, gen)
             return WATCH_TICK
         state["drift"] = []
+        with self._line_lock:
+            self._own_heard_streak = 0
         if state["mode"] == "override":
             self._watch_show(state, "override")
             return WATCH_TICK
-        if self._watch_held(state, samples, sr, at, t0, rule):
+        if not _silent(p) and self._watch_held(state, path, player, gen, samples, sr, at, t0, rule):
             return WATCH_TICK
         state["not_heard"] += 1
         state["missing"] = state["missing"] + 1 if p.state == "missing" else 0
@@ -1148,8 +1301,16 @@ class SyncController:
         if (state["missing"] >= rule["missing_run"]
                 or (rule["unheard_run"] is not None
                     and state["not_heard"] >= rule["unheard_run"])):
-            self._watch_pause(state, p)
+            self._watch_pause(state, p, path, player, gen)
         return WATCH_TICK
+
+    def _on_line_unlocked(self, t):
+        if not (self.watch_enabled and self._centre_on()):
+            return False
+        if self._line_since is None or t - self._line_since < WATCH_LINE_SINCE:
+            return False
+        return (sum(1 for u in self._line if 0.0 <= t - u <= WATCH_LINE_KEEP)
+                >= WATCH_LINE_LOOKS)
 
     def _on_line(self, t):
         """Whether the film was on the stream's time at `t` (a look's t0):
@@ -1158,12 +1319,8 @@ class SyncController:
         WATCH_LINE_SINCE since it was last put where its sound is
         (_line_break). Only ever so for a copy that sounds different (the
         hold is for those), with the watcher on."""
-        if not (self.watch_enabled and self._centre_on()):
-            return False
-        if self._line_since is None or t - self._line_since < WATCH_LINE_SINCE:
-            return False
-        return (sum(1 for u in list(self._line) if 0.0 <= t - u <= WATCH_LINE_KEEP)
-                >= WATCH_LINE_LOOKS)
+        with self._line_lock:
+            return self._on_line_unlocked(t)
 
     def _line_break(self, t, why):
         """The film was put where its sound is - by `why`, at `t` - and not
@@ -1173,23 +1330,33 @@ class SyncController:
         WATCH_LINE_SINCE). Its time on the stream starts afresh with the
         next look that hears it; the offset known meanwhile was measured
         from where it stood, and goes."""
-        if self._on_line(t):
+        with self._line_lock:
+            was_on = self._on_line_unlocked(t)
+            self._line.clear()
+            self._line_since = None
+            self._disp = None
+            self._own_heard_streak = 0
+            self._line_epoch += 1
+        if was_on:
             diagnostics.log(f"watch: the film follows its sound ({why}) - not held to its "
                             f"place for the next {WATCH_LINE_SINCE:.0f} s")
-        self._line.clear()
-        self._line_since = None
-        self._disp = None
 
     def _displaced(self, t):
         """The offset the film's sound is known to sit at in the stream
         around `t` (a look's t0), or None: forgotten WATCH_DISP_LAPSE after
         it was last heard there."""
-        disp = self._disp
-        if disp is not None and t - disp["seen"] > WATCH_DISP_LAPSE:
-            disp = self._disp = None
-        return disp
+        with self._line_lock:
+            disp = self._disp
+            if disp is not None and t - disp["seen"] > WATCH_DISP_LAPSE:
+                disp = self._disp = None
+            return dict(disp) if disp is not None else None
 
-    def _watch_held(self, state, samples, sr, at, t0, rule):
+    def _touch_displaced(self, t):
+        with self._line_lock:
+            if self._disp is not None:
+                self._disp["seen"] = max(self._disp["seen"], t)
+
+    def _watch_held(self, state, path, player, gen, samples, sr, at, t0, rule):
         """A playing look that did not hear the film where the film is.
         True when it hears the film at the offset its sound is known to sit
         at here (see WATCH_DISP_MAX): the film holds its place, and the look
@@ -1201,10 +1368,12 @@ class SyncController:
             return False
         disp = self._displaced(t0)
         if disp is not None:
-            q = audio_matcher.film_presence(self.video_path, samples, sr, at + disp["d"],
+            q = audio_matcher.film_presence(path, samples, sr, at + disp["d"],
                                             heard=rule["heard"], missing=rule["missing"])
+            if self._watch_stale(path, player, gen):
+                return True
             if q.state == "heard" and (q.clear is None or q.clear >= WATCH_HEARD_CLEAR):
-                disp["seen"] = t0
+                self._touch_displaced(t0)
                 state["missing"] = state["not_heard"] = 0
                 state["heard"] = (at, t0)        # the stream is where the film is
                 self._watch_show(state, "heard")
@@ -1212,10 +1381,12 @@ class SyncController:
         if t0 >= state["disp_next"] and not state["disp_busy"]:
             state["disp_next"] = t0 + WATCH_DISP_EVERY
             state["disp_busy"] = True
-            self._spawn(self._watch_displaced, state, self._gen, self.video_path, at, t0)
+            with self._line_lock:
+                epoch = self._line_epoch
+            self._spawn(self._watch_displaced, state, gen, path, at, t0, epoch)
         return False
 
-    def _watch_displaced(self, state, gen, path, at, t_look):
+    def _watch_displaced(self, state, gen, path, at, t_look, epoch=None):
         """On a thread, while the film plays and a look has missed it: the
         stream's last WATCH_FAR_LISTEN seconds - which reach back to when
         the film was still heard - searched as a wide search is, around the
@@ -1234,12 +1405,14 @@ class SyncController:
                 path, feats, place - WATCH_FAR_BACK, place + WATCH_FAR_AHEAD, centre=True)
             off = t - place
             # (a pause since is no reason to drop it: the resume wants it; a
-            # sync or another film since is)
+            # sync, line break, or another film since is)
             if (trusted(score, z) and self._gen == gen and self.video_path == path
+                    and not self._closing
                     and state["mode"] in ("playing", "paused")
                     and WATCH_DISP_TOL < abs(off) <= WATCH_DISP_MAX):
                 self._note_displaced(off, t_look, f"near {fmt_time(place)} "
-                                                  f"(score {score:.1f}, z {z:.1f})")
+                                                  f"(score {score:.1f}, z {z:.1f})",
+                                     epoch=epoch)
         except RuntimeError:
             pass      # a silent stream or a gap (MatchError too): nothing to find
         except Exception as e:
@@ -1248,12 +1421,19 @@ class SyncController:
         finally:
             state["disp_busy"] = False
 
-    def _note_displaced(self, off, t, where):
+    def _note_displaced(self, off, t, where, epoch=None):
         """The film's sound was found `off` s from the film's place while
         the film is on the stream's time: remembered, and said once."""
-        known = self._displaced(t)
-        self._disp = {"d": off, "seen": t}
-        if known is None or abs(known["d"] - off) > WATCH_DISP_TOL:
+        with self._line_lock:
+            if epoch is not None and self._line_epoch != epoch:
+                return
+            known = self._disp
+            if known is not None and t - known["seen"] > WATCH_DISP_LAPSE:
+                known = None
+            self._disp = {"d": off, "seen": t}
+            self._own_heard_streak = 0
+            log_it = known is None or abs(known["d"] - off) > WATCH_DISP_TOL
+        if log_it:
             diagnostics.log(f"watch: the film's sound is in the stream {off:+.2f} s from the "
                             f"film's place {where} - holding its place")
 
@@ -1295,8 +1475,10 @@ class SyncController:
         disp = self._displaced(stopped)
         if disp is not None:
             back = off - disp["d"]           # the stream itself, were this the displaced sound
-            if abs(back) <= WATCH_DISP_TOL or (off < 0 and -off > slack and -slack <= back <= 0):
-                disp["seen"] = max(disp["seen"], t0)
+            active = (stopped - disp["seen"]) <= WATCH_DISP_ACTIVE
+            if ((abs(back) <= WATCH_DISP_TOL and (off > 0 or -off > slack or active))
+                    or (off < 0 and -off > slack and -slack <= back <= 0)):
+                self._touch_displaced(t0)
                 return (where - disp["d"],
                         f", its sound {disp['d']:+.2f} s from the film's here", True)
         if abs(off) <= WATCH_DISP_MAX and (off > 0 or -off > slack):
@@ -1304,7 +1486,7 @@ class SyncController:
             return where - off, f", its sound {off:+.2f} s from the film's here", True
         return where, "", False
 
-    def _centre_look(self, p, rule):
+    def _centre_look(self, p, rule, path=None):
         """A playing look as the watcher takes it: the mix's alone
         (audio_matcher.mix_only) until this film's centre has matched the
         stream clearly better than its mix on enough looks - over
@@ -1312,9 +1494,10 @@ class SyncController:
         WATCH_CENTRE_LEAD - and from then on, for as long as this film is
         open, the better of the two (see WATCH_CENTRE_LOOKS). Looks the film
         is quiet for, or the stream silent, count neither way."""
+        path = self.video_path if path is None else path
         count = self._centre_count
-        if count is None or count["path"] != self.video_path:
-            count = self._centre_count = {"path": self.video_path, "on": False, "led": 0,
+        if count is None or count["path"] != path:
+            count = self._centre_count = {"path": path, "on": False, "led": 0,
                                           "looks": collections.deque()}
         if count["on"]:
             return p
@@ -1341,7 +1524,7 @@ class SyncController:
         count = self._centre_count
         return count is not None and count["on"] and count["path"] == self.video_path
 
-    def _watch_drift(self, state, p, at, t0):
+    def _watch_drift(self, state, p, at, t0, path, player, gen):
         """A heard look off by more than DRIFT_TOLERANCE, the same way as
         the looks just before it, moves the film there.
 
@@ -1373,10 +1556,11 @@ class SyncController:
         state["drift"] = recent
         if len(recent) < WATCH_DRIFT_LOOKS or max(recent) - min(recent) > WATCH_DRIFT_AGREE:
             return
-        player = self.player
+        if self._watch_stale(path, player, gen):
+            return
         where = at + p.shift             # the film time the stream carried at t0
         player.sync_seek(where, t0, self.placement_offset())
-        self._lined_up = (self.video_path, player)
+        self._lined_up = (path, player)
         state["drift"] = []
         self._say(f"Pause with the stream: corrected {p.shift:+.2f} s drift.")
         diagnostics.log(f"watch: corrected {p.shift:+.3f} s drift at {fmt_time(where)} "
@@ -1384,11 +1568,13 @@ class SyncController:
         self.q.put(("synced", {"match": where, "at": t0, "trusted": True,
                                "applied": True, "source": "auto"}))
 
-    def _watch_pause(self, state, p):
+    def _watch_pause(self, state, p, path, player, gen):
+        if self._watch_stale(path, player, gen):
+            return
         # The stream stopped after the last heard look and by the first
         # look that did not hear it: about half a look into that one.
         pp = state["stop_at"] + 0.5 * WATCH_LOOK
-        self.player.pause()
+        player.pause()
         now = self._now()
         self._watch_reset(state, "paused")
         # Sound heard before the end of that first look can still hold
@@ -1397,7 +1583,7 @@ class SyncController:
         # stream stays paused. Only what was heard after counts.
         # The stream's window comes forward only if the pause lasts
         # (WATCH_SWAP_HOLD): _watch_paused sends for it.
-        state.update(gen=self._gen, pp=pp, paused_at=now, far_next=now + 1.0, far_n=0,
+        state.update(gen=gen, pp=pp, paused_at=now, far_next=now + 1.0, far_n=0,
                      quiet_from=state["stop_t0"] + WATCH_LOOK,
                      swap_at=now + WATCH_SWAP_HOLD)
         self._watch_show(state, "paused")
@@ -1406,28 +1592,46 @@ class SyncController:
                         f"rule {self.watch_rule}"
                         + (f", centre {p.centre.ncc:.2f}" if p.centre is not None else "") + ")")
 
-    def _watch_paused(self, state):
+    def _far_hit_still_live(self, t0):
+        """If a wide search took longer than WATCH_FAR_TAIL (e.g. a slow
+        whole-film decode), re-verify the stream has not gone silent since."""
+        if self._now() - (t0 + WATCH_FAR_LISTEN) <= WATCH_FAR_TAIL:
+            return True
+        try:
+            tail, sr, _, _ = self._loopback().capture_span(
+                WATCH_FAR_TAIL, timeout=1.0, allow_silence=True)
+        except RuntimeError:
+            return False
+        return not _tail_silent(tail, sr)
+
+    def _watch_paused(self, state, path, player, gen):
         hit = state["far_hit"]
-        if hit is not None and hit[0] == state["token"]:
-            return self._watch_resume(state, hit[1], hit[2], "found by a wide search",
-                                      WATCH_FAR_LISTEN)
+        if hit is not None:
+            state["far_hit"] = None
+            if hit[0] == state["token"] and self._far_hit_still_live(hit[2]):
+                return self._watch_resume(state, hit[1], hit[2], "found by a wide search",
+                                          WATCH_FAR_LISTEN, path=path, player=player, gen=gen)
         cap = self._watch_capture(state)
+        if self._watch_stale(path, player, gen):
+            return WATCH_TICK
         if cap is not None and cap[2] < state["quiet_from"]:
             cap = None                   # it still holds sound from before the stop
         if cap is not None:
-            resumed = self._watch_listen(state, *cap)
+            resumed = self._watch_listen(state, path, player, gen, *cap)
             if resumed is not None:
                 return resumed
+        if self._watch_stale(path, player, gen):
+            return WATCH_TICK
         now = self._now()
         if state["swap_at"] is not None and now >= state["swap_at"]:
             # still paused: a stop worth showing the streamer for
             state["swap_at"] = None
             self.q.put(("swap", True, "pause with the stream: the film's sound stopped"))
         if now >= state["far_next"] and not state["far_busy"]:
-            self._watch_far_start(state, now)
+            self._watch_far_start(state, path, gen, now)
         return WATCH_TICK
 
-    def _watch_listen(self, state, samples, sr, t0):
+    def _watch_listen(self, state, path, player, gen, samples, sr, t0):
         """Paused, one look for the stream coming back. A look that hears
         the film well and clear of any other alignment is a candidate; the
         film plays once a look WATCH_RESUME_GAP or more later agrees with
@@ -1448,23 +1652,36 @@ class SyncController:
         on two films' pauses (20 hours), looks taking the better of the two
         restarted the film 6 times, the mix alone 2 - as before. Returns
         watch_step's wait once the film plays, else None."""
-        path = self.video_path
         heard = max(WATCH_RULES[self.watch_rule]["heard"], WATCH_RESUME_HEARD)
         reach = WATCH_RESUME_REACH
+        use_feats = getattr(audio_matcher.film_presence, "_accepts_feats", False)
+        prepped = None
+
+        def look(at, lo, hi):
+            nonlocal prepped
+            if use_feats:
+                if (prepped is None and isinstance(samples, np.ndarray)
+                        and float(np.abs(samples).max(initial=0.0)) > 1e-5):
+                    prepped = audio_matcher.prep_capture(samples, sr)
+                return audio_matcher.film_presence(path, samples, sr, at, lo=lo, hi=hi,
+                                                   heard=heard, centre=False, feats=prepped)
+            return audio_matcher.film_presence(path, samples, sr, at, lo=lo, hi=hi,
+                                               heard=heard, centre=False)
+
         cand = state["cand"]
         if cand is not None and t0 - cand[1] > 1.0:
             cand = state["cand"] = None      # never confirmed: start over
         if cand is not None:
             pred = cand[0] + (t0 - cand[1])
             # a look reaching back past the film's start would answer quiet
-            p = audio_matcher.film_presence(path, samples, sr, pred, lo=max(-reach, -pred),
-                                            hi=reach, heard=heard, centre=False)
+            p = look(pred, max(-reach, -pred), reach)
             if _resumable(p) and abs(p.shift) <= WATCH_RESUME_AGREE:
                 if t0 - cand[1] >= WATCH_RESUME_GAP:
                     # two looks, apart enough to hear different sound,
                     # agreeing on where the stream is: play the film
                     return self._watch_resume(state, pred + p.shift, t0,
-                                              "the film's sound is back")
+                                              "the film's sound is back",
+                                              path=path, player=player, gen=gen)
                 return None                  # agrees, too soon to count as a second
         # back where it stopped (the resume can be anywhere in the look), and
         # where it would be had it played on: a "pause" that was a stretch of
@@ -1484,8 +1701,7 @@ class SyncController:
                 looks.append((cont, -WATCH_REJOIN_REACH, WATCH_REJOIN_REACH))
         best = None
         for at, lo, hi in looks:
-            p = audio_matcher.film_presence(path, samples, sr, at, lo=max(lo, -at), hi=hi,
-                                            heard=heard, centre=False)
+            p = look(at, max(lo, -at), hi)
             if _resumable(p) and (best is None or p.ncc > best[0].ncc):
                 best = (p, at)
         if best is not None:
@@ -1494,10 +1710,11 @@ class SyncController:
             if cand is None or abs((where - cand[0]) - (t0 - cand[1])) > WATCH_RESUME_AGREE:
                 state["cand"] = (where, t0)  # the first look, or one that disagrees
             elif t0 - cand[1] >= WATCH_RESUME_GAP:
-                return self._watch_resume(state, where, t0, "the film's sound is back")
+                return self._watch_resume(state, where, t0, "the film's sound is back",
+                                          path=path, player=player, gen=gen)
         return None
 
-    def _watch_far_start(self, state, now):
+    def _watch_far_start(self, state, path, gen, now):
         since = now - state["paused_at"]
         every = next(e for limit, e in WATCH_FAR_EVERY if since < limit)
         state["far_next"] = now + every
@@ -1514,10 +1731,10 @@ class SyncController:
             hi = min(max(pp, state.get("cont") or pp), pp + WATCH_FAR_REACH) + WATCH_FAR_AHEAD
         # the whole film on its own flag: the near searches go on meanwhile
         state["whole_busy" if lo is None else "far_busy"] = True
-        self._spawn(self._watch_far, state, state["token"], self.video_path, lo, hi,
-                    state["quiet_from"])
+        self._spawn(self._watch_far, state, state["token"], path, lo, hi,
+                    state["quiet_from"], gen)
 
-    def _watch_far(self, state, token, path, lo, hi, quiet_from):
+    def _watch_far(self, state, token, path, lo, hi, quiet_from, gen=None):
         """A wide search, on a thread of its own: the stream's last
         WATCH_FAR_LISTEN seconds matched from lo to hi (None: the whole
         film), once all of them were heard after quiet_from and only if
@@ -1563,7 +1780,11 @@ class SyncController:
             # 1742 searches each: none by the centre, one by the mix).
             centre = self._centre_on()
             t, score, z = audio_matcher.find_match_audio(path, feats, lo, hi, centre=centre)
-            if trusted(score, z) and state["token"] == token:
+            if (trusted(score, z) and state["token"] == token
+                    and not self._closing and self.video_path == path
+                    and (gen is None or self._gen == gen)
+                    and not self._busy and not self.session_running()
+                    and self._far_hit_still_live(t0)):
                 self._log("watch", "audio", lo, hi, t, score, z, WATCH_FAR_LISTEN,
                           applied=True, **({"by": "centre"} if centre else {}))
                 state["far_hit"] = (token, t, t0)
@@ -1574,10 +1795,15 @@ class SyncController:
         finally:
             state["whole_busy" if lo is None else "far_busy"] = False
 
-    def _watch_resume(self, state, where, t0, why, span=WATCH_LOOK):
+    def _watch_resume(self, state, where, t0, why, span=WATCH_LOOK,
+                      path=None, player=None, gen=None):
         """Play the film from `where`, the film time the stream carried at
         t0 - the start of the recording it was found in, `span` long."""
-        player = self.player
+        path = self.video_path if path is None else path
+        player = self.player if player is None else player
+        gen = self._gen if gen is None else gen
+        if self._watch_stale(path, player, gen):
+            return WATCH_TICK
         paused = self._now() - state["paused_at"]
         where, note, kept = self._watch_place(state, where, t0, span)
         why += note
@@ -1590,10 +1816,11 @@ class SyncController:
             self._say(f"Pause with the stream: couldn't play the film again ({e}).")
             state.update(far_hit=None, cand=None)    # found afresh before another try
             return 1.0
-        self._lined_up = (self.video_path, player)
+        self._lined_up = (path, player)
         self._watch_reset(state, "playing")
+        state["gen"] = gen
         state["heard"] = (where, t0)
-        self._stream_heard = (self.video_path, where, t0)
+        self._stream_heard = (path, where, t0)
         self.q.put(("swap", False, "pause with the stream: the stream resumed"))
         self.q.put(("synced", {"match": where, "at": t0, "trusted": True,
                                "applied": True, "source": "resume"}))
@@ -1617,10 +1844,10 @@ class SyncController:
                                 f"{type(e).__name__}: {e}")
         self._spawn(run)
 
-    def _watch_prefetch(self, at):
+    def _watch_prefetch(self, at, path=None):
         """The film's next block of sound, decoded ahead on a thread, so a
         look never waits on ffmpeg as playback moves into it."""
-        path = self.video_path
+        path = self.video_path if path is None else path
         nxt = audio_matcher.presence_block_start(at + 20.0)
         if self._prefetching or audio_matcher.presence_cached(path, nxt):
             return
@@ -1731,6 +1958,8 @@ class SyncController:
 
     def _measure_stream_worker(self, stream_rect, key):
         info = {"what": "stream", "ok": False, "key": key}
+        path = self.video_path
+        player = self.player
         try:
             mon = self._loopback()
             start = mon.mark()
@@ -1738,29 +1967,32 @@ class SyncController:
             seen, rate = self._grab_stream_cuts(stream_rect)
             heard = time.perf_counter() - began
             samples, sr, t0, _ = mon.capture_span(heard, start=start, timeout=5.0)
-            here = self.player.time()
+            here = player.time() if self.player is player else None
             lo, hi = (None, None)
             if here is not None:
                 here -= self.placement_offset()
                 lo, hi = here - SEARCH_WINDOW, here + SEARCH_WINDOW
             match_t, score, z = audio_matcher.find_match_audio(
-                self.video_path, audio_matcher.prep_capture(samples, sr), lo, hi)
+                path, audio_matcher.prep_capture(samples, sr), lo, hi)
             if not trusted(score, z):
                 raise RuntimeError("the film's sound was not clear in the stream")
-            match_t, _ = self._refine(samples, sr, match_t, "picture timing")
+            match_t, _ = self._refine(samples, sr, match_t, "picture timing", path=path)
             lag_lo, lag_hi = picture_timing.LAG_RANGE
             pts, frames = picture_timing.decode_frames(
-                self.video_path, match_t - lag_hi - 0.1, heard + lag_hi - lag_lo + 0.2, (64, 36))
+                path, match_t - lag_hi - 0.1, heard + lag_hi - lag_lo + 0.2, (64, 36))
             film_cuts = picture_timing.cuts(
                 pts[1:], picture_timing.change(picture_timing.normalize(frames)))
             res = picture_timing.stream_lag(seen, lambda t: match_t + (t - t0), film_cuts)
             if res is None:
                 raise RuntimeError(f"too few scene changes to go by ({len(seen)} seen)")
             before = self.placement_offset()
-            self.picture_lags[key] = {"lag": round(res["lag"], 4), "cuts": res["cuts"],
-                                      "when": time.strftime("%Y-%m-%d %H:%M")}
-            self.stream_key = key
-            self._shift(self.placement_offset() - before)
+            with self._lock:
+                self.picture_lags[key] = {"lag": round(res["lag"], 4), "cuts": res["cuts"],
+                                          "when": time.strftime("%Y-%m-%d %H:%M")}
+                self.stream_key = key
+            if (not self._closing and self.video_path == path
+                    and self.player is player and not self.session_running()):
+                self._shift(self.placement_offset() - before)
             info.update(ok=True, lag=res["lag"], cuts=res["cuts"], seen=res["seen"])
             diagnostics.log(f"picture: {key or 'the stream'}'s picture runs "
                             f"{res['lag'] * 1000:+.0f} ms behind its sound ({res['cuts']} of "
@@ -1774,14 +2006,15 @@ class SyncController:
             self._measuring = False
             self.q.put(("picture", info))
 
-    def _refine(self, samples, sr, match_t, what):
+    def _refine(self, samples, sr, match_t, what, path=None):
         """(match_t made exact from the recording, True) - audio_matcher.
         refine_match - or (match_t, False) when the recording is not clear
         enough for that. A refinement is a line in the log (its size says
         how far out the matcher was), and so is a refinement that failed
         outright."""
+        path = self.video_path if path is None else path
         try:
-            fine = audio_matcher.refine_match(samples, sr, self.video_path, match_t)
+            fine = audio_matcher.refine_match(samples, sr, path, match_t)
         except Exception as e:
             diagnostics.log(f"{what}: refining match {match_t:.3f} failed: {e}")
             return match_t, False
@@ -1791,26 +2024,28 @@ class SyncController:
                         f"({(fine - match_t) * 1000:+.1f} ms)")
         return fine, True
 
-    def _after_sync(self, gen, refine=False):
+    def _after_sync(self, gen, path=None, player=None, refine=False):
         """What follows a sync, on a thread: with refine, the sync made
         exact on fresh sound (its own recording could not do it); then the
         film window's own picture timed against the player's clock - only
         the built-in player's window is StreamSync's to grab. One after the
         other, as each moves the film and must not measure while the other
         does."""
+        path = self.video_path if path is None else path
+        player = self.player if player is None else player
         film = (self.grab is not None and self.film_picture_rect is not None
-                and self.player is self.embedded and not self._closing)
+                and player is self.embedded and not self._closing)
         if not (refine or film):
             return
 
         def run():
             if refine:
-                self._refine_worker(gen)
+                self._refine_worker(gen, path=path, player=player)
             if film:
-                self._time_film_worker(gen)
+                self._time_film_worker(gen, path=path)
         threading.Thread(target=run, daemon=True).start()
 
-    def _refine_worker(self, gen):
+    def _refine_worker(self, gen, path=None, player=None):
         """A sync whose own recording was not clear enough to make exact (a
         quiet scene, a voice over it, a stream still settling after a jump)
         is only as good as the matcher's 16 ms steps - one left the film 21
@@ -1822,9 +2057,10 @@ class SyncController:
         sync just after its seek heard it - and is followed only once a
         second look agrees with it, so a stream still on the move is not
         chased."""
-        player = self.player
-        moved_on = lambda: (self._gen != gen or self._closing or self.player is not player
-                            or self.session_running())
+        path = self.video_path if path is None else path
+        player = self.player if player is None else player
+        moved_on = lambda: (self._gen != gen or self._closing or self.video_path != path
+                            or self.player is not player or self.session_running())
         try:
             mon = self._loopback()
             seen = None                 # a big difference, waiting on a second look
@@ -1845,7 +2081,9 @@ class SyncController:
                 if pos is None or player.settling():
                     continue                # paused, or being corrected meanwhile
                 off = self.placement_offset()
-                fine = audio_matcher.refine_match(samples, sr, self.video_path, pos - off)
+                fine = audio_matcher.refine_match(samples, sr, path, pos - off)
+                if moved_on():
+                    return
                 if fine is None:
                     continue
                 drift = fine + off - pos
@@ -1853,6 +2091,8 @@ class SyncController:
                                                 or abs(drift - seen) > REFINE_SAME):
                     seen = drift            # the stream moved: is it still moving?
                     continue
+                if moved_on():
+                    return
                 diagnostics.log(f"sync: made exact on {REFINE_LISTEN:.0f} s more of the "
                                 f"stream - the film moved {drift * 1000:+.1f} ms"
                                 + (" (the stream had moved since the match; seen twice)"
@@ -1870,9 +2110,11 @@ class SyncController:
         except Exception as e:
             diagnostics.log(f"sync: making the match exact stopped: {e}")
 
-    def _time_film_worker(self, gen):
+    def _time_film_worker(self, gen, path=None):
+        path = self.video_path if path is None else path
         player = self.embedded
-        moved_on = lambda: self._gen != gen or self._closing
+        moved_on = lambda: (self._gen != gen or self._closing or self.video_path != path
+                            or self.player is not player or self.session_running())
         try:
             time.sleep(1.0)
             for attempt in range(LEAD_TRIES):
@@ -1882,7 +2124,7 @@ class SyncController:
                         if moved_on():
                             return
                         time.sleep(0.2)
-                res = self._time_film_once(player, moved_on)
+                res = self._time_film_once(player, moved_on, path)
                 if res is None:
                     return              # moved on, or not to be timed now (logged)
                 if res:
@@ -1892,6 +2134,8 @@ class SyncController:
                                 "tries (still or dark scenes)"
                                 + ("" if self.film_lead is None else
                                    f"; still allowing {self.film_lead * 1000:.1f} ms"))
+                return
+            if moved_on():
                 return
             before = self.placement_offset()
             self.film_lead = (res["lead"] if self.film_lead is None
@@ -1905,7 +2149,7 @@ class SyncController:
         except Exception as e:
             diagnostics.log(f"picture: timing the film window failed: {e}")
 
-    def _time_film_once(self, player, moved_on):
+    def _time_film_once(self, player, moved_on, path):
         """One look at the film window: picture_timing.film_lead's result;
         {} when the frames were not clear enough this time (try again); None
         when it is not to be timed now - moved on, or why logged."""
@@ -1923,17 +2167,24 @@ class SyncController:
             if skip:
                 diagnostics.log(f"picture: the film window was not timed: {skip}")
             return None
+        clk_before = player.clock()
+        if clk_before is None:
+            return {}
         band, crop = picture_timing.band(rect)      # as the stream's is grabbed
         times, images = self.grab(band, LEAD_SECONDS, LEAD_WIDTH)
-        pos = [playing_position_at(player, t) for t in times]
+        clk_after = player.clock()
         if moved_on():
             return None
-        if player.settling() or any(p is None for p in pos):
-            return {}                   # corrected meanwhile: look again
-        lo = min(pos) - 0.5
+        if (player.settling() or clk_after is None
+                or abs((clk_after[0] - clk_before[0]) - (clk_after[1] - clk_before[1])) > 0.015):
+            return {}                   # corrected or drifted meanwhile: look again
+        pos = clk_after[0] + (times - clk_after[1])
+        lo = float(pos.min()) - 0.5
         pts, frames = picture_timing.decode_frames(
-            self.video_path, lo, max(pos) - lo + 0.5, (images.shape[2], images.shape[1]),
+            path, lo, float(pos.max()) - lo + 0.5, (images.shape[2], images.shape[1]),
             crop=crop)
+        if moved_on():
+            return None
         res = picture_timing.film_lead(times, picture_timing.normalize(images), pos,
                                        pts, picture_timing.normalize(frames))
         if res is None or not LEAD_RANGE[0] <= res["lead"] <= LEAD_RANGE[1]:
@@ -2061,10 +2312,12 @@ class SyncController:
     def stop_hosting(self):
         """Close this computer's tunnel and relay, or cancel them opening.
         In the background: cloudflared can take seconds to exit."""
-        h, self.hosting = self.hosting, None
-        self.public_relay = None
+        with self._lock:
+            h, self.hosting = self.hosting, None
+            self.public_relay = None
+            if h is not None:
+                self._ended_hosting.append(h)
         if h is not None:
-            self._ended_hosting.append(h)
             threading.Thread(target=h.stop, daemon=True).start()
 
     def _tunnel_down(self, h):
@@ -2122,8 +2375,17 @@ class SyncController:
 
     # ------------------------------------------------------------ settings
 
+    @staticmethod
+    def _finite_num(val):
+        return (not isinstance(val, bool)
+                and isinstance(val, (int, float))
+                and math.isfinite(val))
+
     def save_config(self, ui):
         """Write the controller's settings plus the shell's `ui` dict."""
+        with self._lock:
+            picture_lags = {k: dict(v) if isinstance(v, dict) else v
+                            for k, v in self.picture_lags.items()}
         cfg = dict(ui)
         cfg.update({
             "video_path": self.video_path,
@@ -2135,12 +2397,24 @@ class SyncController:
             "host_via": self.host_via,
             "position_from": self.position_from,
             "line_up": self.line_up,
-            "picture_lags": self.picture_lags,
+            "picture_lags": picture_lags,
             "stream_key": self.stream_key,
             "film_lead": self.film_lead,
         })
+        payload = json.dumps(cfg)
         try:
-            CONFIG_PATH.write_text(json.dumps(cfg))
+            fd, tmp_name = tempfile.mkstemp(prefix=".streamsync-", suffix=".tmp",
+                                            dir=str(CONFIG_PATH.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, CONFIG_PATH)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         except OSError:
             # The log is the only witness: a save that fails silently on
             # exit looks identical to one that worked.
@@ -2156,45 +2430,60 @@ class SyncController:
         exists (the shell must be ready for that - macOS shows its video
         window first)."""
         try:
-            cfg = json.loads(CONFIG_PATH.read_text())
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         if not isinstance(cfg, dict):
             return {}
-        self.audio_device = cfg.get("audio_device", "") or ""
+        dev = cfg.get("audio_device")
+        self.audio_device = dev if isinstance(dev, str) else ""
+        raw_interval = cfg.get("auto_interval", 30)
         try:
-            self.auto_interval = max(10, int(cfg.get("auto_interval", 30)))
-        except (TypeError, ValueError):
+            if isinstance(raw_interval, bool):
+                raise ValueError
+            self.auto_interval = max(10, int(raw_interval))
+        except (TypeError, ValueError, OverflowError):
             self.auto_interval = 30
         # Pause with the stream replaced auto mode's "Follow the stream's
         # pauses", and starts as that was left (on, unless switched off)
         self.watch_enabled = bool(cfg.get("pause_with_stream", cfg.get("auto_follow", True)))
-        if cfg.get("pause_rule") in WATCH_RULES:
-            self.watch_rule = cfg["pause_rule"]
-        if cfg.get("relay_url"):
-            self.relay_url = cfg["relay_url"]
-        if cfg.get("host_via") in ("tunnel", "relay"):
-            self.host_via = cfg["host_via"]
-        if cfg.get("position_from") in ("listen", "player"):
-            self.position_from = cfg["position_from"]
-        if cfg.get("line_up") in ("sound", "picture"):
-            self.line_up = cfg["line_up"]
+        rule = cfg.get("pause_rule")
+        if isinstance(rule, str) and rule in WATCH_RULES:
+            self.watch_rule = rule
+        relay = cfg.get("relay_url")
+        if isinstance(relay, str) and relay:
+            self.relay_url = relay
+        via = cfg.get("host_via")
+        if isinstance(via, str) and via in ("tunnel", "relay"):
+            self.host_via = via
+        pf = cfg.get("position_from")
+        if isinstance(pf, str) and pf in ("listen", "player"):
+            self.position_from = pf
+        lu = cfg.get("line_up")
+        if isinstance(lu, str) and lu in ("sound", "picture"):
+            self.line_up = lu
         lags = cfg.get("picture_lags")
         if isinstance(lags, dict):
             lo, hi = picture_timing.LAG_RANGE
             self.picture_lags = {
                 str(k): v for k, v in lags.items()
-                if isinstance(v, dict) and isinstance(v.get("lag"), (int, float))
+                if isinstance(v, dict) and self._finite_num(v.get("lag"))
                 and lo <= v["lag"] <= hi}
-        self.stream_key = str(cfg.get("stream_key") or "")
+        sk = cfg.get("stream_key")
+        self.stream_key = sk if isinstance(sk, str) else ""
         lead = cfg.get("film_lead")
-        if isinstance(lead, (int, float)) and LEAD_RANGE[0] <= lead <= LEAD_RANGE[1]:
+        if self._finite_num(lead) and LEAD_RANGE[0] <= lead <= LEAD_RANGE[1]:
             self.film_lead = float(lead)
         return cfg
 
     def film_to_restore(self, cfg):
         path = cfg.get("video_path")
-        return path if path and Path(path).is_file() else None
+        if not isinstance(path, str) or not path:
+            return None
+        try:
+            return path if Path(path).is_file() else None
+        except (OSError, ValueError):
+            return None
 
     # ------------------------------------------------------------ shutdown
 
@@ -2217,6 +2506,11 @@ class SyncController:
             h.kill()
         if self._monitor is not None:
             self._monitor.stop()
+        if self.external is not None:
+            try:
+                self.external.stop()
+            except Exception:
+                pass
         try:
             self.embedded.stop()
         except Exception:

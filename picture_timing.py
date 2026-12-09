@@ -46,6 +46,8 @@ FRAME_MARGIN = 0.004  # ...and how much better than the frames either side
 LEAD_SPREAD = 0.03    # s: a frame further than this from the median is an outlier
 BAND = (0.30, 0.60)   # a picture's rows grabbed to time it: its middle, clear of subtitles
 BAND_MOST = (1280, 240)   # px: a band wider or taller than this is cut to its middle
+FLAT_STD = 2.0        # grayscale std (0..255) under this is a flat/black frame
+DECODE_TIMEOUT = 120.0
 
 # What a browser appends to a page's title, and the unread count a site
 # puts in front of it ("(45) willneff - Twitch - Brave"): neither names the
@@ -127,30 +129,47 @@ def decode_frames(path, t0, dur, size, crop=None):
            "-ss", f"{t0:.3f}", "-i", path, "-t", f"{dur:.3f}",
            "-map", "0:v:0", "-an", "-sn", "-vf", ",".join(vf),
            "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"]
-    out = subprocess.run(cmd, capture_output=True, creationflags=_creationflags())
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=DECODE_TIMEOUT,
+                             creationflags=_creationflags())
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Timed out reading the film's pictures.")
     data = np.frombuffer(out.stdout, np.uint8)
     n = data.size // (w * h)
     frames = data[:n * w * h].reshape(n, h, w)
     pts = np.array([float(x) for x in
                     re.findall(rb"pts_time:\s*(-?[0-9.]+)", out.stderr)][:n])
-    if pts.size != n or n < 2:
+    if pts.size != n:
         raise RuntimeError("Could not read the film's pictures there.")
     keep = pts > -0.0005
+    if int(keep.sum()) < 2:
+        raise RuntimeError("Could not read the film's pictures there.")
     return t0 + pts[keep], frames[keep]
 
 
 def normalize(frames):
     """Each image as a zero-mean, unit-length float32 row: the dot product
     of two rows is the images' correlation, so brightness, contrast and a
-    re-encode's colour shift all drop out."""
-    x = np.asarray(frames, np.float32).reshape(len(frames), -1)
+    re-encode's colour shift all drop out. Flat/black frames (std under
+    FLAT_STD) become zero rows so dark stretches never spam fake cuts."""
+    arr = np.asarray(frames, np.float32)
+    if arr.size == 0 or arr.shape[0] == 0:
+        return np.zeros((0, 0), np.float32)
+    x = arr.reshape(arr.shape[0], -1)
     x = x - x.mean(axis=1, keepdims=True)
-    return x / (np.linalg.norm(x, axis=1, keepdims=True) + 1e-6)
+    flat = x.std(axis=1, keepdims=True) < FLAT_STD
+    norm = np.linalg.norm(x, axis=1, keepdims=True)
+    return np.where(flat, 0.0, x / (norm + 1e-6)).astype(np.float32)
 
 
 def change(norm):
-    """1 - correlation of each image with the one before: len(norm) - 1."""
-    return 1.0 - np.sum(norm[1:] * norm[:-1], axis=1)
+    """1 - correlation of each image with the one before: len(norm) - 1.
+    Consecutive flat/zero frames report 0.0 instead of 1.0."""
+    if len(norm) < 2:
+        return np.zeros(0, np.float32)
+    c = 1.0 - np.sum(norm[1:] * norm[:-1], axis=1)
+    flat = np.sum(norm * norm, axis=1) < 0.5
+    return np.where(flat[1:] & flat[:-1], 0.0, c)
 
 
 def cuts(times, signal, threshold=CUT, gap=CUT_GAP):
@@ -274,6 +293,8 @@ def film_lead(times, norm, positions, ref_pts, ref_norm):
     Returns {"lead", "frames", "spread"} or None if too few frames were
     seen clearly (a still scene, the window covered).
     """
+    if len(norm) == 0 or len(ref_norm) < 2:
+        return None
     positions = np.asarray(positions, float)
     ref_pts = np.asarray(ref_pts, float)
     s = norm @ ref_norm.T

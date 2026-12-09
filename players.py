@@ -26,9 +26,12 @@ truth read off the displayed frames):
 
 import base64
 import ctypes
+import http.client
 import json
 import math
 import os
+import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -74,8 +77,14 @@ RATE_SETTLE = 1.3           # libvlc applies a rate change ~1 s late
 SEEK_SETTLE = 15.0
 SLOW_SEEK = 2.0
 CLOCK_EVENTS = 4
-EXT_PORT = 9723
-EXT_PASSWORD = "streamsync"
+EXT_PORT = 9723             # legacy default; ExternalPlayer picks an ephemeral port
+EXT_PASSWORD = None         # legacy symbol; ExternalPlayer generates a random secret
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 if sys.platform == "darwin":
     VLC_EXE_CANDIDATES = [
@@ -154,8 +163,10 @@ class _ClosedLoop:
     """Put playback on a line - "at T at time c, then 1x" - and see that it
     gets there: seek (or trim, if already close), measure once playback
     has settled, trim what is left. One correction runs at a time; a new
-    goal or a pause cancels it. Subclasses provide _clk, _seek_line(guess)
-    and _set_rate(r)."""
+    goal or a pause cancels it. Subclasses provide _clk,
+    _seek_line(guess, line, gen) and _set_rate(r)."""
+
+    _async_seek = False
 
     def _init_loop(self, stall_guess):
         self._clk = PlaybackClock()
@@ -166,20 +177,24 @@ class _ClosedLoop:
         self._trimming = False
         self._paused_at = None      # where the last paused nudge put playback
         self._loop_lock = threading.Lock()
+        self._rate_lock = threading.Lock()
 
-    def _desired(self, at):
-        T, c = self._line
+    def _desired(self, at, line=None):
+        if line is None:
+            line = self._line
+        T, c = line
         return T + (at - c)
 
     def _cancel(self):
-        with self._loop_lock:
-            self._gen += 1
-            self._line = None
-            self._working = False
-            self._paused_at = None
-            trimming, self._trimming = self._trimming, False
-        if trimming:
-            self._set_rate(1.0)
+        with self._rate_lock:
+            with self._loop_lock:
+                self._gen += 1
+                self._line = None
+                self._working = False
+                self._paused_at = None
+                trimming, self._trimming = self._trimming, False
+            if trimming:
+                self._set_rate(1.0)
 
     def goto(self, target, at, exact=False):
         """Playback should be at `target` at perf_counter() time `at`, and
@@ -187,28 +202,36 @@ class _ClosedLoop:
         exact (a nudge): get there even from under SETTLE_TOL away."""
         now = time.perf_counter()
         want = target + (now - at)
-        with self._loop_lock:
-            if (self._working and self._line is not None
-                    and abs(self._desired(now) - want) < 0.05):
-                return                    # already on its way there
-            self._gen += 1
-            gen = self._gen
-            self._line = (want, now)
-            self._working = True
-            self._paused_at = None
-            trimming, self._trimming = self._trimming, False
+        with self._rate_lock:
+            with self._loop_lock:
+                if (not exact and self._working and self._line is not None
+                        and abs(self._desired(now) - want) < 0.05):
+                    return                # already on its way there
+                self._gen += 1
+                gen = self._gen
+                line = (want, now)
+                self._line = line
+                self._working = True
+                self._paused_at = None
+                trimming, self._trimming = self._trimming, False
+            if trimming:
+                self._set_rate(1.0)
         if trimming:
-            self._set_rate(1.0)
             cur = None                     # mid-transition: not measurable
         else:
             cur = self._clk.position(now) if self._clk.count() >= 2 else None
         err = None if cur is None else cur - want
         if err is not None and abs(err) <= TRIM_MAX:
-            guess = None
+            guess, do_seek = None, False
         else:
             guess = self._stall
-            self._seek_line(guess)
-        threading.Thread(target=self._correct, args=(gen, guess, err, exact),
+            if self._async_seek:
+                do_seek = True
+            else:
+                self._seek_line(guess, line, gen)
+                do_seek = False
+        threading.Thread(target=self._correct,
+                         args=(gen, line, guess, err, exact, do_seek),
                          daemon=True).start()
 
     def settling(self):
@@ -248,14 +271,28 @@ class _ClosedLoop:
             time.sleep(0.02)
         return False
 
-    def _error(self):
+    def _error(self, line=None):
         now = time.perf_counter()
         pos = self._clk.position(now)
-        return None if pos is None else pos - self._desired(now)
+        if pos is None:
+            return None
+        if line is None:
+            with self._loop_lock:
+                line = self._line
+            if line is None:
+                return None
+        return pos - self._desired(now, line)
 
-    def _correct(self, gen, seek_guess, err, exact=False):
+    def _correct(self, gen, line, seek_guess, err, exact=False, do_seek=False):
         try:
             for _ in range(4):
+                if do_seek:
+                    do_seek = False
+                    if not self._current(gen):
+                        return
+                    self._seek_line(seek_guess, line, gen)
+                    if not self._current(gen):
+                        return
                 if seek_guess is not None:
                     began = time.perf_counter()
                     if not self._settle(gen, timeout=SEEK_SETTLE):
@@ -265,7 +302,7 @@ class _ClosedLoop:
                         import diagnostics
                         diagnostics.log(f"player: a seek took {waited:.1f} s to play on "
                                         f"(stall guess {self._stall:.2f} s)")
-                    err = self._error()
+                    err = self._error(line)
                     if err is None:
                         return
                     if abs(err) < 1.5:
@@ -281,34 +318,46 @@ class _ClosedLoop:
                     return
                 if abs(err) > TRIM_MAX:
                     seek_guess = self._stall
-                    self._seek_line(seek_guess)
+                    self._seek_line(seek_guess, line, gen)
+                    if not self._current(gen):
+                        return
                     continue
                 # ahead (err > 0): run slow; behind: run fast
                 rate = 1.0 - TRIM_RATE if err > 0 else 1.0 + TRIM_RATE
-                with self._loop_lock:
-                    if not self._current(gen):
-                        return
-                    self._trimming = True
-                self._set_rate(rate)
+                with self._rate_lock:
+                    with self._loop_lock:
+                        if not self._current(gen):
+                            return
+                        self._trimming = True
+                    self._set_rate(rate)
                 if not self._wait(gen, abs(err) / TRIM_RATE):
                     return                 # cancelled: _cancel reset the rate
-                with self._loop_lock:
-                    if not self._current(gen):
-                        return
-                    self._trimming = False
-                self._set_rate(1.0)
+                with self._rate_lock:
+                    with self._loop_lock:
+                        if not self._current(gen):
+                            return
+                        self._trimming = False
+                    self._set_rate(1.0)
                 if not self._wait(gen, RATE_SETTLE):
                     return
                 self._clk.reset()          # events in the transition are off
                 if not self._settle(gen):
                     return
-                err = self._error()
+                err = self._error(line)
                 if err is None:
                     return
         finally:
-            with self._loop_lock:
-                if self._gen == gen:
-                    self._working = False
+            with self._rate_lock:
+                with self._loop_lock:
+                    reset_rate = self._gen == gen and self._trimming
+                    if self._gen == gen:
+                        self._working = False
+                        self._trimming = False
+                if reset_rate:
+                    try:
+                        self._set_rate(1.0)
+                    except Exception:
+                        pass
 
     def nudge(self, delta):
         """Shift playback by `delta` seconds against where it is heading."""
@@ -445,8 +494,15 @@ class EmbeddedPlayer(_ClosedLoop):
         self.has_media = False
         return self
 
-    def _seek_line(self, guess):
-        t = max(0.0, self._desired(time.perf_counter()) + guess)
+    def _seek_line(self, guess, line=None, gen=None):
+        if gen is not None and not self._current(gen):
+            return
+        if line is None:
+            with self._loop_lock:
+                line = self._line
+            if line is None:
+                return
+        t = max(0.0, self._desired(time.perf_counter(), line) + guess)
         ms = int(round(t * 1000))
         self._clk.reset(ignore=ms / 1000.0)
         self.mp.set_time(ms)
@@ -485,7 +541,12 @@ class EmbeddedPlayer(_ClosedLoop):
         return True
 
     def load(self, path):
-        self.mp.set_media(self.instance.media_new(path))
+        media = self.instance.media_new(path)
+        if media is None:
+            raise VLCError(f"VLC could not open {path}.")
+        self._cancel()
+        self._clk.reset()
+        self.mp.set_media(media)
         # A guard, and an idempotent one: hand libvlc our drawable again
         # and turn its own fullscreen off. libvlc keeps both across
         # set_media already (checked on 3.0.23: get_hwnd() and
@@ -520,7 +581,9 @@ class EmbeddedPlayer(_ClosedLoop):
         if not self.mp.is_playing():
             self._clk.reset()
             self._restartable()
-            self.mp.play()
+            if self.mp.play() == -1:
+                raise VLCError("VLC could not start playing the film - is it "
+                               "still where it was? Open it again to check.")
         began = time.perf_counter()
         told = moved = False
         while True:
@@ -647,6 +710,8 @@ class EmbeddedPlayer(_ClosedLoop):
         if state in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped,
                      vlc.State.NothingSpecial):
             self._restartable()
+            if self._muted is not None:
+                self.mp.audio_set_mute(self._muted)
             self.mp.play()
         else:
             self.mp.pause()
@@ -800,35 +865,49 @@ class ExternalPlayer(_ClosedLoop):
     """
 
     POLL = 0.05
+    _async_seek = True
 
-    def __init__(self, exe=None, port=EXT_PORT, password=EXT_PASSWORD):
+    def __init__(self, exe=None, port=None, password=None):
         self.exe = exe or self._find_vlc()
-        self.port = port
-        self.password = password
+        self.port = _free_port() if port is None else port
+        self.password = secrets.token_urlsafe(18) if password is None else password
         self.proc = None
         self.has_media = False
         self.duration = None
         self._playing = False
         self._heard = (None, float("-inf"))   # (status, when) the poller got
         self._auth = "Basic " + base64.b64encode(
-            (":" + password).encode()).decode()
+            (":" + self.password).encode()).decode()
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._load_lock = threading.Lock()
         self._init_loop(EXT_STALL_GUESS)
         self._poller = None
         self._stop_poll = threading.Event()
 
     @staticmethod
     def _find_vlc():
+        try:
+            import depcheck
+            dll = depcheck.vlc_dll_path()
+            if dll:
+                p = Path(dll)
+                exe = (p.parent.parent / "VLC") if sys.platform == "darwin" else (p.parent / "vlc.exe")
+                if exe.is_file():
+                    return str(exe)
+        except Exception:
+            pass
         for p in VLC_EXE_CANDIDATES:
             if Path(p).is_file():
                 return p
-        raise VLCError("Could not find vlc.exe - install VLC from videolan.org.")
+        name = "VLC.app" if sys.platform == "darwin" else "vlc.exe"
+        raise VLCError(f"Could not find {name} - install VLC from videolan.org.")
 
     def _request(self, params=None, timeout=2.0):
         url = f"http://127.0.0.1:{self.port}/requests/status.json"
         if params:
             url += "?" + urllib.parse.urlencode(params)
         req = urllib.request.Request(url, headers={"Authorization": self._auth})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with self._opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
 
     def _cmd(self, command, val=None, key="val"):
@@ -844,6 +923,19 @@ class ExternalPlayer(_ClosedLoop):
         except Exception:
             return False
 
+    def _reap_proc(self):
+        p = self.proc
+        if p is None:
+            return
+        poll = getattr(p, "poll", None)
+        if poll is not None and poll() is not None:
+            try:
+                if hasattr(p, "wait"):
+                    p.wait(timeout=0.1)
+            except Exception:
+                pass
+            self.proc = None
+
     def load(self, path):
         # Native separators: VLC on Windows silently ignores a forward-slash
         # path - empty playlist, state "stopped", no error - on both the
@@ -851,73 +943,141 @@ class ExternalPlayer(_ClosedLoop):
         # with forward slashes. The identical backslash path plays fine.
         # No-op on macOS.
         path = str(Path(path))
+        self._cancel()
+        self._clk.reset()
         try:
             from matcher import probe
             duration = probe(path)[0]
         except Exception:
             duration = None
-        if self._alive():
-            # in_play takes the MRL as `input=`; `val=` is silently ignored
-            # and the film already playing carries on
-            self._cmd("in_play", path, key="input")
-        else:
-            argv = [
-                self.exe, "--extraintf", "http",
-                "--http-host", "127.0.0.1",
-                "--http-port", str(self.port),
-                "--http-password", self.password,
-                "--no-video-title-show",
-            ]
-            if sys.platform != "darwin":
-                # Cocoa VLC has no one-instance option and treats an
-                # unknown option as fatal: it would exit before the HTTP
-                # interface ever came up. (Not needed there anyway: the
-                # binary is exec'd directly, so Launch Services never
-                # hands the file to a running copy.)
-                argv.append("--no-one-instance")
-            argv.append(path)
-            self.proc = subprocess.Popen(argv)
-            deadline = time.perf_counter() + 12.0
-            while time.perf_counter() < deadline:
-                if self._alive():
-                    break
-                time.sleep(0.25)
+        with self._load_lock:
+            self._reap_proc()
+            if self._alive():
+                # in_play takes the MRL as `input=`; `val=` is silently ignored
+                # and the film already playing carries on
+                self._cmd("in_play", path, key="input")
             else:
-                raise VLCError("External VLC did not come up with its HTTP "
-                               "interface enabled.")
-        # Only once VLC has accepted the new film (in_play returned, or the
-        # spawned VLC answered): the poller turns its position fraction
-        # into seconds with this, and the new film's length over the old
-        # film's playback is a wrong clock for everything reading it.
-        # Accepted is not yet switched - VLC changes film on its own thread
-        # after in_play, so for a moment its status can still show the old
-        # one, scaled by this. That window is left open.
-        self.duration = duration
-        self.has_media = True
-        self._clk.reset()
-        if self._poller is None or not self._poller.is_alive():
-            self._stop_poll.clear()
-            self._poller = threading.Thread(target=self._poll, daemon=True)
-            self._poller.start()
+                argv = [
+                    self.exe, "--extraintf", "http",
+                    "--http-host", "127.0.0.1",
+                    "--http-port", str(self.port),
+                    "--http-password", self.password,
+                    "--no-video-title-show",
+                ]
+                if sys.platform != "darwin":
+                    # Cocoa VLC has no one-instance option and treats an
+                    # unknown option as fatal: it would exit before the HTTP
+                    # interface ever came up. (Not needed there anyway: the
+                    # binary is exec'd directly, so Launch Services never
+                    # hands the file to a running copy.)
+                    argv.append("--no-one-instance")
+                argv.append(path)
+                proc = subprocess.Popen(argv)
+                self.proc = proc
+                deadline = time.perf_counter() + 12.0
+                while time.perf_counter() < deadline:
+                    if self._alive():
+                        break
+                    poll = getattr(proc, "poll", None)
+                    if poll is not None and poll() is not None:
+                        self._reap_proc()
+                        raise VLCError("External VLC exited before its HTTP "
+                                       "interface came up.")
+                    time.sleep(0.25)
+                else:
+                    try:
+                        if hasattr(proc, "terminate"):
+                            proc.terminate()
+                        if hasattr(proc, "wait"):
+                            proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            if hasattr(proc, "kill"):
+                                proc.kill()
+                            if hasattr(proc, "wait"):
+                                proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    if self.proc is proc:
+                        self.proc = None
+                    raise VLCError("External VLC did not come up with its HTTP "
+                                   "interface enabled.")
+            # Only once VLC has accepted the new film (in_play returned, or the
+            # spawned VLC answered): the poller turns its position fraction
+            # into seconds with this, and the new film's length over the old
+            # film's playback is a wrong clock for everything reading it.
+            # Accepted is not yet switched - VLC changes film on its own thread
+            # after in_play, so for a moment its status can still show the old
+            # one, scaled by this. That window is left open.
+            self.duration = duration
+            self.has_media = True
+            self._clk.reset()
+            self._paused_at = None
+            if self._poller is None or not self._poller.is_alive():
+                self._stop_poll.clear()
+                self._poller = threading.Thread(target=self._poll, daemon=True)
+                self._poller.start()
+
+    def _poll_status(self, conn, timeout=0.5):
+        """Fetch status.json over a persistent HTTP/1.1 keep-alive connection,
+        falling back to self._request when tests override it."""
+        if "_request" in self.__dict__:
+            return self._status(timeout=timeout), None
+        headers = {"Authorization": self._auth, "Connection": "keep-alive"}
+        for attempt in range(2):
+            reused = conn is not None
+            try:
+                if conn is None:
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+                conn.request("GET", "/requests/status.json", headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                if resp.status != 200:
+                    conn.close()
+                    return None, None
+                if resp.will_close:
+                    conn.close()
+                    conn = None
+                return json.loads(body.decode("utf-8", "replace")), conn
+            except Exception:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+                if not reused:
+                    return None, None
+        return None, None
 
     def _poll(self):
         last = None
-        while not self._stop_poll.is_set():
-            before = time.perf_counter()
-            st = self._status(timeout=0.5)
-            after = time.perf_counter()
-            if st:
-                self._heard = (st, after)
-                self._playing = st.get("state") == "playing"
-                pos = self._position(st)
-                if self._playing and pos is not None and pos != last:
-                    self._clk.observe(pos, (before + after) / 2)
-                last = pos
-            elif after - self._heard[1] > EXT_STATUS_STALE:
-                # not known to be playing any more, so its clock is not
-                # one to run on: time() would count up a closed VLC
-                self._playing = False
-            self._stop_poll.wait(self.POLL)
+        conn = None
+        try:
+            while not self._stop_poll.is_set():
+                before = time.perf_counter()
+                st, conn = self._poll_status(conn, timeout=0.5)
+                after = time.perf_counter()
+                if st:
+                    self._heard = (st, after)
+                    self._playing = st.get("state") == "playing"
+                    if self._playing:
+                        self._paused_at = None
+                    pos = self._position(st)
+                    if self._playing and pos is not None and pos != last:
+                        self._clk.observe(pos, (before + after) / 2)
+                    last = pos
+                elif after - self._heard[1] > EXT_STATUS_STALE:
+                    # not known to be playing any more, so its clock is not
+                    # one to run on: time() would count up a closed VLC
+                    self._playing = False
+                self._stop_poll.wait(self.POLL)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def _status(self, timeout=1.0):
         try:
@@ -926,11 +1086,10 @@ class ExternalPlayer(_ClosedLoop):
             return None
 
     def _latest(self):
-        """VLC's status as the poller last heard it, None if it has not
-        heard VLC lately. Before the poller starts (nothing loaded yet) a
-        request of its own: there is nothing else to go on."""
+        """VLC's status as the poller last heard it, None if the poller is not
+        running or has not heard VLC lately (never blocks the caller on HTTP)."""
         if self._poller is None or not self._poller.is_alive():
-            return self._status()
+            return None
         st, at = self._heard
         if time.perf_counter() - at > EXT_STATUS_STALE:
             return None
@@ -969,23 +1128,37 @@ class ExternalPlayer(_ClosedLoop):
         self.pause()
         self.seek(seconds)
 
-    def _seek_line(self, guess):
+    def _seek_line(self, guess, line=None, gen=None):
         """HTTP seeks are whole-second only: pick the next whole second the
         line will reach and fire the seek at exactly that wall moment."""
-        def target():
-            return self._desired(time.perf_counter()) + guess
+        if line is None:
+            with self._loop_lock:
+                line = self._line
+            if line is None:
+                return
 
-        n = math.floor(target()) + 1
-        if n - target() < 0.35:  # too tight to schedule reliably
-            n += 1
-        while True:
-            d = (n - EXT_CMD_LEAD) - target()
-            if d <= 0:
-                break
-            time.sleep(min(d, 0.05))
+        def target():
+            return self._desired(time.perf_counter(), line) + guess
+
+        t0 = target()
+        if t0 <= 0.0:
+            n = 0
+        else:
+            n = math.floor(t0) + 1
+            if n - t0 < 0.35:  # too tight to schedule reliably
+                n += 1
+            while True:
+                if gen is not None and not self._current(gen):
+                    return
+                d = (n - EXT_CMD_LEAD) - target()
+                if d <= 0:
+                    break
+                time.sleep(min(d, 0.05))
+        if gen is not None and not self._current(gen):
+            return
         self._clk.reset(skip=1)          # the status echoes the target first
         try:
-            self._cmd("seek", str(int(n)))
+            self._cmd("seek", str(int(max(0, n))))
         except Exception:
             pass
 
@@ -1012,11 +1185,26 @@ class ExternalPlayer(_ClosedLoop):
         except Exception:
             pass
 
+    def nudge(self, delta):
+        """Shift playback by `delta` seconds. Playing: closed-loop trim or
+        seek; paused: direct non-loop seek so paused nudges never wait on a
+        whole-second tick or leave settling() stuck."""
+        if self.is_playing():
+            return super().nudge(delta)
+        base = self._paused_at
+        if base is None:
+            base = self.time()
+        if base is None:
+            return
+        target = max(0.0, base + delta)
+        self.seek(target)
+        self._paused_at = target
+
     def seek(self, seconds):
         self._cancel()
         self._clk.reset(skip=1)
         try:
-            self._cmd("seek", str(int(round(seconds))))
+            self._cmd("seek", str(max(0, int(round(seconds)))))
         except Exception:
             pass
 

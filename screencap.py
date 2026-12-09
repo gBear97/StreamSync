@@ -20,6 +20,7 @@ import numpy as np
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000         # layered windows too, as the eye sees them
 DIB_RGB_COLORS = 0
+HGDI_ERROR = ctypes.c_void_p(-1).value
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -79,21 +80,29 @@ def grab(rect, seconds, width=160, stop=None):
     if cw < f or ch < f:
         raise ValueError("There is nothing to grab there.")
     screen = _GetDC(None)
-    mem = _CreateCompatibleDC(screen)
-    bmi = BITMAPINFO()
-    head = bmi.bmiHeader
-    head.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    head.biWidth, head.biHeight = cw, -ch       # top-down rows
-    head.biPlanes, head.biBitCount = 1, 32
-    bits = ctypes.c_void_p()
-    dib = _CreateDIBSection(mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits),
-                            None, 0)
-    if not dib or not bits.value:
-        _DeleteDC(mem)
-        _ReleaseDC(None, screen)
-        raise OSError("Could not make room to grab the screen.")
-    old = _SelectObject(mem, dib)
+    if not screen:
+        raise OSError("Could not access the screen.")
+    mem = None
+    dib = None
+    old = None
     try:
+        mem = _CreateCompatibleDC(screen)
+        if not mem:
+            raise OSError("Could not make room to grab the screen.")
+        bmi = BITMAPINFO()
+        head = bmi.bmiHeader
+        head.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        head.biWidth, head.biHeight = cw, -ch       # top-down rows
+        head.biPlanes, head.biBitCount = 1, 32
+        bits = ctypes.c_void_p()
+        dib = _CreateDIBSection(mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits),
+                                None, 0)
+        if not dib or not bits.value:
+            raise OSError("Could not make room to grab the screen.")
+        old = _SelectObject(mem, dib)
+        if old in (None, 0, -1, HGDI_ERROR):
+            old = None
+            raise OSError("Could not prepare the screen buffer.")
         view = np.ctypeslib.as_array(ctypes.cast(bits, ctypes.POINTER(ctypes.c_uint8)),
                                      shape=(ch, cw, 4))
         green = view[:, :, 1].reshape(ch // f, f, cw // f, f)
@@ -110,7 +119,10 @@ def grab(rect, seconds, width=160, stop=None):
             raise OSError("The screen could not be read.")
         return np.array(times), np.array(images)
     finally:
-        _SelectObject(mem, old)
-        _DeleteObject(dib)
-        _DeleteDC(mem)
+        if old:
+            _SelectObject(mem, old)
+        if dib:
+            _DeleteObject(dib)
+        if mem:
+            _DeleteDC(mem)
         _ReleaseDC(None, screen)

@@ -15,6 +15,7 @@ import imageio_ffmpeg
 
 _DUR_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _START_RE = re.compile(r"start:\s*(-?\d+(?:\.\d+)?)")
+PROBE_TIMEOUT = 30.0
 
 
 class MatchError(RuntimeError):
@@ -27,11 +28,14 @@ def _creationflags():
 
 def probe(path):
     """Return (duration_s, container_start_time_s)."""
-    out = subprocess.run(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", path],
-        capture_output=True, text=True, errors="replace",
-        creationflags=_creationflags(),
-    ).stderr
+    try:
+        out = subprocess.run(
+            [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", path],
+            capture_output=True, text=True, errors="replace",
+            timeout=PROBE_TIMEOUT, creationflags=_creationflags(),
+        ).stderr
+    except subprocess.TimeoutExpired:
+        raise MatchError("ffmpeg timed out reading this file.")
     m = _DUR_RE.search(out)
     if not m:
         raise MatchError("ffmpeg could not read this file as a video.")

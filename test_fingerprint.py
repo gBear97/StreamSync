@@ -58,41 +58,63 @@ def encode(x, path, bitrate):
 
 
 def main():
-    tmp = tempfile.mkdtemp()
     film = synth(240, seed=11)
+    with tempfile.TemporaryDirectory() as tmp:
+        print("encoding two 'releases' of the same film audio...")
+        rel_a = os.path.join(tmp, "release_a.m4a")   # the host's copy
+        rel_b = os.path.join(tmp, "release_b.m4a")   # the viewer's copy:
+        encode(film, rel_a, "128k")                  # different bitrate, gain,
+        encode((film * 0.82), rel_b, "96k")          # same content
 
-    print("encoding two 'releases' of the same film audio...")
-    rel_a = os.path.join(tmp, "release_a.m4a")   # the host's copy
-    rel_b = os.path.join(tmp, "release_b.m4a")   # the viewer's copy:
-    encode(film, rel_a, "128k")                  # different bitrate, gain,
-    encode((film * 0.82), rel_b, "96k")          # same content
+        host_words = fingerprint.fingerprint_file(rel_a)
+        print(f"host fingerprint: {len(host_words)} words "
+              f"({len(host_words) * 2 // 1024} KB for {240 / 60:.0f} min)")
 
-    host_words = fingerprint.fingerprint_file(rel_a)
-    print(f"host fingerprint: {len(host_words)} words "
-          f"({len(host_words) * 2 // 1024} KB for {240 / 60:.0f} min)")
+        # 0a. volume invariance down to -30 dB via RMS pre-normalization
+        w0 = fingerprint.fingerprint_samples(film, SR)
+        for db in (-20, -25, -30):
+            scaled = (film * (10.0 ** (db / 20.0))).astype(np.float32)
+            ber_gain = fingerprint.ber_at(w0, fingerprint.fingerprint_samples(scaled, SR))
+            assert ber_gain < 0.02, f"gain {db} dB BER too high: {ber_gain:.4f}"
+        print("volume invariance: -20/-25/-30 dB hashes match full-scale (BER < 0.02)")
 
-    # 1. same media verifies, offset ~0
-    delta, ber = session.verify_media(host_words, rel_b)
-    print(f"same media: verified, delta {delta:+.3f}s, worst ber {ber:.3f}")
-    assert abs(delta) < 0.05, delta
-    assert ber < fingerprint.VERIFY_BER
+        # 0b. streaming fingerprint_file matches single-shot decode + fingerprint_samples
+        # even across frequent chunk boundaries
+        full_pcm = audio_matcher.decode_audio(rel_a, 0.0, audio_matcher.probe(rel_a)[0])
+        ref_words = fingerprint.fingerprint_samples(full_pcm, SR)
+        saved_chunk = fingerprint.FP_STREAM_CHUNK_S
+        fingerprint.FP_STREAM_CHUNK_S = 15.0
+        try:
+            streamed = fingerprint.fingerprint_file(rel_a)
+        finally:
+            fingerprint.FP_STREAM_CHUNK_S = saved_chunk
+        assert len(streamed) == len(ref_words), (len(streamed), len(ref_words))
+        stream_ber = fingerprint.ber_at(streamed, ref_words)
+        assert stream_ber < 0.02, f"streaming parity BER {stream_ber:.4f}"
+        print(f"streaming fingerprint_file: exact length ({len(streamed)} words), BER {stream_ber:.4f}")
 
-    # 1b. a release with 1.37 s of extra lead-in (another studio logo)
-    shifted = os.path.join(tmp, "release_c.m4a")
-    lead = np.zeros(int(1.37 * SR), np.float32)
-    encode(np.concatenate([lead, film * 0.9]), shifted, "96k")
-    delta, ber = session.verify_media(host_words, shifted)
-    print(f"shifted release: delta {delta:+.3f}s (true +1.370s), ber {ber:.3f}")
-    assert abs(delta - 1.37) < 0.04, delta
+        # 1. same media verifies, offset ~0
+        delta, ber = session.verify_media(host_words, rel_b)
+        print(f"same media: verified, delta {delta:+.3f}s, worst ber {ber:.3f}")
+        assert abs(delta) < 0.05, delta
+        assert ber < fingerprint.VERIFY_BER
 
-    # 2. wrong media is rejected
-    other = os.path.join(tmp, "other.m4a")
-    encode(synth(240, seed=99), other, "128k")
-    try:
-        session.verify_media(host_words, other)
-        raise AssertionError("wrong media was NOT rejected")
-    except matcher.MatchError as e:
-        print(f"wrong media: correctly rejected ({str(e)[:60]}...)")
+        # 1b. a release with 1.37 s of extra lead-in (another studio logo)
+        shifted = os.path.join(tmp, "release_c.m4a")
+        lead = np.zeros(int(1.37 * SR), np.float32)
+        encode(np.concatenate([lead, film * 0.9]), shifted, "96k")
+        delta, ber = session.verify_media(host_words, shifted)
+        print(f"shifted release: delta {delta:+.3f}s (true +1.370s), ber {ber:.3f}")
+        assert abs(delta - 1.37) < 0.04, delta
+
+        # 2. wrong media is rejected
+        other = os.path.join(tmp, "other.m4a")
+        encode(synth(240, seed=99), other, "128k")
+        try:
+            session.verify_media(host_words, other)
+            raise AssertionError("wrong media was NOT rejected")
+        except matcher.MatchError as e:
+            print(f"wrong media: correctly rejected ({str(e)[:60]}...)")
 
     # 3. voice delay measurement: host words cut on the UTC grid, as
     # HostSession sends them

@@ -26,9 +26,12 @@ at its start for a host - over a fake of libvlc 3's first play, and on
 real libvlc where VLC is installed (Windows CI, a Mac with VLC.app).
 """
 
+import http.server
+import json
 import os
 import pathlib
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1005,38 +1008,307 @@ def real_paused_start():
             print("SKIPPED real libvlc: no instance (VLC's plugins not found)")
             return
         folder = tempfile.mkdtemp(prefix="streamsync-players-")
-        film = os.path.join(folder, "film.mp4")
-        _film(film)
-        p = players.EmbeddedPlayer._around(inst, inst.media_player_new())
-        p.load(film)
-        assert p.clock_state()[:2] == (0.0, False), p.clock_state()
-        p.pause_at(37.3)
-        time.sleep(0.3)
-        state, at = p.mp.get_state(), p.time()
-        assert state == REAL_VLC.State.Paused and abs(at - 37.3) < 0.05, (state, at)
-        assert p.clock_state()[:2] == (at, False), p.clock_state()
-        p.ensure_playing()
-        time.sleep(0.6)
-        later = p.time()
-        assert 37.4 < later < 38.6, later
-        p.stop()
-        print(f"real libvlc {REAL_VLC.libvlc_get_version().decode()}: never played, "
-              f"paused at {at:.2f} s, played on to {later:.2f} s")
-
-        gone = players.EmbeddedPlayer._around(inst, inst.media_player_new())
-        gone.load(os.path.join(folder, "gone.mp4"))
-        began = time.perf_counter()
+        p = gone = None
         try:
-            gone.pause_at(5.0)
-            raise AssertionError("a gone film was paused at 5 s")
-        except players.VLCError as e:
-            assert "could not play" in str(e), e
-        took = time.perf_counter() - began
-        assert took < 3.0, took
-        print(f"real libvlc: a gone film fails in {took:.1f} s")
+            film = os.path.join(folder, "film.mp4")
+            _film(film)
+            p = players.EmbeddedPlayer._around(inst, inst.media_player_new())
+            p.load(film)
+            assert p.clock_state()[:2] == (0.0, False), p.clock_state()
+            p.pause_at(37.3)
+            time.sleep(0.3)
+            state, at = p.mp.get_state(), p.time()
+            assert state == REAL_VLC.State.Paused and abs(at - 37.3) < 0.05, (state, at)
+            assert p.clock_state()[:2] == (at, False), p.clock_state()
+            p.ensure_playing()
+            time.sleep(0.6)
+            later = p.time()
+            assert 37.4 < later < 38.6, later
+            p.stop()
+            print(f"real libvlc {REAL_VLC.libvlc_get_version().decode()}: never played, "
+                  f"paused at {at:.2f} s, played on to {later:.2f} s")
+
+            gone = players.EmbeddedPlayer._around(inst, inst.media_player_new())
+            gone.load(os.path.join(folder, "gone.mp4"))
+            began = time.perf_counter()
+            try:
+                gone.pause_at(5.0)
+                raise AssertionError("a gone film was paused at 5 s")
+            except players.VLCError as e:
+                assert "could not play" in str(e), e
+            took = time.perf_counter() - began
+            assert took < 3.0, took
+            print(f"real libvlc: a gone film fails in {took:.1f} s")
+        finally:
+            for obj in (p, gone):
+                if obj is not None:
+                    try:
+                        obj.stop()
+                    except Exception:
+                        pass
+            try:
+                inst.release()
+            except Exception:
+                pass
+            shutil.rmtree(folder, ignore_errors=True)
     finally:
         players.vlc = saved
 
+
+
+def rapid_small_nudges():
+    """A1: consecutive exact nudges smaller than 50 ms (e.g. +1 frame) while
+    a correction is already running must accumulate instead of being dropped."""
+    p, mp = make(stall=0.1, seed=5)
+    try:
+        now = time.perf_counter()
+        before = mp.truth(now)
+        frame = 1.0 / 24.0   # ~41.7 ms (< 50 ms dedup threshold)
+        p.nudge(frame)
+        assert p._working, "first nudge should start correction worker"
+        p.nudge(frame)       # arrives while _working is True
+        wait_done(p)
+        time.sleep(0.3)
+        later = time.perf_counter()
+        net = mp.truth(later) - (before + (later - now))
+        print(f"rapid small nudges (2 x +{frame * 1000:.1f} ms): net {net * 1000:+.1f} ms")
+        assert abs(net - 2 * frame) < 0.02, f"second small nudge dropped: net={net:+.4f} s"
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def cancel_and_rate_cleanup():
+    """A2: concurrent _cancel() stops ExternalPlayer._seek_line promptly without
+    raising or sending stale seeks; exceptions in _correct() always restore
+    rate 1.0 and clear _trimming/_working."""
+    # 1. ExternalPlayer._seek_line cancelled mid-wait
+    p = players.ExternalPlayer(exe="vlc")
+    p.duration = 600.0
+    p.has_media = True
+    seeks_sent = []
+
+    def fake_request(params=None, timeout=2.0):
+        if params and params.get("command") == "seek":
+            seeks_sent.append(params["val"])
+        return {"state": "playing", "position": 0.1, "length": 600, "time": 60}
+
+    p._request = fake_request
+    try:
+        p.sync_seek(120.0, time.perf_counter(), 0.0)
+        time.sleep(0.08)
+        assert p._working, "async external seek should be running"
+        began = time.perf_counter()
+        p._cancel()
+        deadline = time.perf_counter() + 1.0
+        while p._working and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        took = time.perf_counter() - began
+        assert not p._working and took < 0.6, (p._working, took)
+        count_after = len(seeks_sent)
+        time.sleep(0.15)
+        assert len(seeks_sent) == count_after, f"stale seek sent after cancel: {seeks_sent}"
+        print(f"cancel mid-external-seek: exited in {took * 1000:.0f} ms, no stale seek")
+    finally:
+        p.stop()
+
+    # 2. Exception during _correct() while trimming must restore 1x rate and flags
+    p, mp = make(stall=0.1, seed=6)
+    saved_hook = threading.excepthook
+    try:
+        rates = []
+        real_set_rate = mp.set_rate
+
+        def track_rate(r):
+            rates.append(r)
+            real_set_rate(r)
+
+        def fail_wait(gen, seconds):
+            raise RuntimeError("injected error mid-trim")
+
+        mp.set_rate = track_rate
+        p._wait = fail_wait
+        threading.excepthook = lambda args: None
+        p.nudge(0.1)
+        wait_done(p, timeout=3)
+        assert not p._trimming and not p._working, (p._trimming, p._working)
+        assert len(rates) == 2 and rates[0] != 1.0 and rates[-1] == 1.0,             f"rate not restored to 1.0 on error: {rates}"
+        print("rate cleanup: exception mid-trim restored 1.0x rate and cleared flags")
+    finally:
+        threading.excepthook = saved_hook
+        p._cancel()
+        mp.stop()
+
+
+def external_security_and_keepalive():
+    """S6: random per-instance credentials and ephemeral ports, _latest() stays
+    silent without a poller, _poll() reuses one keep-alive TCP socket, and
+    _request() ignores HTTP_PROXY."""
+    p1 = players.ExternalPlayer(exe="vlc")
+    p2 = players.ExternalPlayer(exe="vlc")
+    assert p1.password != "streamsync" and p2.password != "streamsync"
+    assert p1.password != p2.password and len(p1.password) >= 16
+    assert 1024 <= p1.port <= 65535 and 1024 <= p2.port <= 65535
+    # Without a running poller, _latest() returns None without issuing HTTP calls
+    called = []
+    p1._request = lambda *a, **kw: called.append(1) or {}
+    assert p1._latest() is None and not called, called
+
+    # Real localhost HTTP/1.1 keep-alive server
+    stats = {"accepted": 0, "requests": 0, "auth_ok": True}
+    expected_auth = None
+
+    class KeepAliveServer(http.server.ThreadingHTTPServer):
+        def get_request(self):
+            conn, addr = super().get_request()
+            stats["accepted"] += 1
+            return conn, addr
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            stats["requests"] += 1
+            if self.headers.get("Authorization") != expected_auth:
+                stats["auth_ok"] = False
+            body = json.dumps({"state": "playing", "position": 0.25, "length": 400, "time": 100}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = KeepAliveServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_thread.start()
+    saved_proxy = os.environ.get("HTTP_PROXY")
+    os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"  # unreachable proxy
+    p = players.ExternalPlayer(exe="vlc", port=port)
+    expected_auth = p._auth
+    try:
+        st = p._request()
+        assert st["length"] == 400 and stats["auth_ok"], (st, stats)
+        # Now start poller and confirm it reuses a single TCP connection
+        stats["accepted"] = 0
+        stats["requests"] = 0
+        p._stop_poll.clear()
+        p._poller = threading.Thread(target=p._poll, daemon=True)
+        p._poller.start()
+        deadline = time.perf_counter() + 3.0
+        while stats["requests"] < 4 and time.perf_counter() < deadline:
+            time.sleep(0.03)
+        assert stats["requests"] >= 4, stats
+        assert stats["accepted"] == 1, f"poller opened {stats['accepted']} TCP sockets for {stats['requests']} polls"
+        assert stats["auth_ok"], "Basic auth header mismatch"
+        print(f"external HTTP: random password/port, proxy bypassed, {stats['requests']} polls over 1 TCP connection")
+    finally:
+        if saved_proxy is None:
+            os.environ.pop("HTTP_PROXY", None)
+        else:
+            os.environ["HTTP_PROXY"] = saved_proxy
+        p.stop()
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=2.0)
+
+
+def player_edge_cases():
+    """Embedded load/play/mute/toggle_pause and External seek/nudge/load edge cases."""
+    saved = players.vlc, players.subprocess, sys.modules.get("matcher")
+    players.vlc = FAKE_VLC
+    try:
+        # 1. EmbeddedPlayer.load() rejects None media without disturbing clock;
+        #    a valid load() cancels any running correction and resets the clock.
+        class MixMediaInst:
+            def media_new(self, path):
+                return None if path == "missing.mkv" else ("media", path)
+
+        mp = AnchorMP()
+        p = players.EmbeddedPlayer._around(MixMediaInst(), mp)
+        p._clk.observe(50.0, 1.0)
+        assert p._clk.count() == 1
+        try:
+            p.load("missing.mkv")
+            raise AssertionError("load() accepted None media")
+        except players.VLCError:
+            pass
+        assert p._clk.count() == 1, "failed load() cleared active film clock"
+        p._working = True
+        p._line = (50.0, 1.0)
+        p.load("good.mkv")
+        assert p._clk.count() == 0 and not p._working and p._line is None,             (p._clk.count(), p._working, p._line)
+
+        # 2. ensure_playing() fails promptly when mp.play() returns -1
+        class FailPlayMP(Libvlc3MP):
+            def play(self):
+                super().play()
+                return -1
+
+        p_fail = players.EmbeddedPlayer._around(None, FailPlayMP())
+        p_fail.has_media = True
+        began = time.perf_counter()
+        try:
+            p_fail.ensure_playing()
+            raise AssertionError("play() == -1 did not raise VLCError")
+        except players.VLCError:
+            pass
+        assert time.perf_counter() - began < 0.5
+
+        # 3. toggle_pause() from Stopped/NothingSpecial re-applies self._muted
+        mp_m = Libvlc3MP(state=FAKE_VLC.State.Stopped)
+        p_m = players.EmbeddedPlayer._around(None, mp_m)
+        p_m.has_media = True
+        p_m.set_mute(True)
+        mp_m.muted = False   # pretend VLC reset mute on stop
+        p_m.toggle_pause()
+        assert mp_m.muted is True, f"toggle_pause did not re-apply mute: {mp_m.log}"
+
+        # 4. ExternalPlayer.seek(-5) clamps at 0; paused nudge sends direct seek clamped at 0
+        ext = players.ExternalPlayer(exe="vlc")
+        ext.duration = 200.0
+        ext.has_media = True
+        http = FakeHTTP(ext)
+        ext.seek(-5.0)
+        assert http.commands("seek")[-1][0]["val"] == "0", http.sent
+        # Paused external nudge: direct whole-second seek, no loop worker, clamped at 0
+        ext._latest = lambda: {"state": "paused", "position": 0.05, "length": 200, "time": 10}
+        ext.nudge(-1.0)
+        assert not ext._working and abs(ext._paused_at - 9.0) < 1e-6, ext._paused_at
+        assert http.commands("seek")[-1][0]["val"] == "9", http.sent
+        ext.nudge(-20.0)
+        assert http.commands("seek")[-1][0]["val"] == "0" and ext._paused_at == 0.0, http.sent
+        ext.stop()
+
+        # 5. ExternalPlayer.load() breaks early if spawned VLC exits immediately
+        sys.modules["matcher"] = types.SimpleNamespace(probe=lambda path: (100.0, 0.0))
+        ext2 = players.ExternalPlayer(exe="vlc")
+        FakeHTTP(ext2, up=False)
+
+        class DeadProc:
+            def poll(self):
+                return 1
+
+        players.subprocess = types.SimpleNamespace(Popen=lambda argv: DeadProc())
+        began = time.perf_counter()
+        try:
+            ext2.load("film.mkv")
+            raise AssertionError("exited VLC did not raise VLCError")
+        except players.VLCError:
+            pass
+        assert time.perf_counter() - began < 1.0, "load() waited full timeout after VLC exited"
+        ext2.stop()
+        print("player edge cases: null media, play()=-1, toggle_pause mute, external clamp/nudge/dead-proc")
+    finally:
+        players.vlc, players.subprocess = saved[0], saved[1]
+        if saved[2] is None:
+            sys.modules.pop("matcher", None)
+        else:
+            sys.modules["matcher"] = saved[2]
 
 def main():
     # 1. the clock: dated position vs truth, despite stale, late events
@@ -1167,6 +1439,12 @@ def main():
     # at its start for a host - libvlc 3 as measured, then real libvlc
     paused_start()
     real_paused_start()
+
+    # 11. regression tests (A1, A2, S6, edge cases)
+    rapid_small_nudges()
+    cancel_and_rate_cleanup()
+    external_security_and_keepalive()
+    player_edge_cases()
     print("PLAYERS TEST PASSED")
 
 
