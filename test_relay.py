@@ -4,6 +4,7 @@ a host reconnecting with its token (also over its own stale socket), and
 both ways a session ends. Plus the cache's keys on their own: one per
 chunk number, however the number is spelt."""
 
+import asyncio
 import base64
 import json
 import os
@@ -17,20 +18,25 @@ from websockets.sync.client import connect as _connect
 
 import relay_server
 
-PORT = 8899
-URL = f"ws://127.0.0.1:{PORT}"
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def connect(url):
     return _connect(url).__enter__()   # as session.Link does
 
 
-def wait_for_relay(port, timeout=15):
+def wait_for_relay(port, timeout=15, proc=None):
     """Until a relay just started accepts connections. A fixed 1.5 s
     sleep was not always enough on CI's Intel Mac runner, where Python
     can take longer than that to start and import websockets."""
     end = time.monotonic() + timeout
     while True:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"relay exited early with code {proc.returncode}")
         try:
             socket.create_connection(("127.0.0.1", port), timeout=1).close()
             return
@@ -38,6 +44,15 @@ def wait_for_relay(port, timeout=15):
             if time.monotonic() > end:
                 raise
             time.sleep(0.1)
+
+
+def stop_proc(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def send(ws, obj):
@@ -48,13 +63,13 @@ def recv(ws, timeout=5):
     return json.loads(ws.recv(timeout=timeout))
 
 
-def quiet_link(obj):
+def quiet_link(obj, port):
     """A connection that goes quiet the way a half-open one does: it opens,
     sends `obj`, and never reads again - so it never answers the relay's
     close handshake. Raw socket, because a websockets client answers it."""
-    s = socket.create_connection(("127.0.0.1", PORT), timeout=5)
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
     key = base64.b64encode(os.urandom(16)).decode()
-    s.sendall((f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n"
+    s.sendall((f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                f"Sec-WebSocket-Key: {key}\r\n"
                "Sec-WebSocket-Version: 13\r\n\r\n").encode())
@@ -104,14 +119,184 @@ def check_cache_keys():
     print("cache keys: one slot per chunk number, however it is spelt")
 
 
+def check_code_alphabet():
+    for bad in ("0", "O", "1", "I"):
+        assert bad not in relay_server.CODE_ALPHABET, bad
+    state = relay_server.RelayState()
+    for _ in range(200):
+        code = relay_server.make_code(state)
+        assert not any(c in code for c in "0O1I"), code
+    print("code alphabet: excludes 0/O/1/I")
+
+
+def check_in_process_hardening():
+    """Unit-level checks against relay_server.handle() using an isolated
+    RelayState: displaced-host frame rejection, end_room cleanup, cache byte
+    cap, connection cap, handshake timeout, and MAX_ROOMS/MAX_VIEWERS."""
+    class FakeWS:
+        def __init__(self, incoming=None):
+            self.q = asyncio.Queue()
+            for item in (incoming or ()):
+                self.q.put_nowait(item)
+            self.sent = []
+            self.closed = False
+
+        async def recv(self):
+            item = await self.q.get()
+            if item is None:
+                raise ConnectionClosed(None, None)
+            return item
+
+        async def send(self, text):
+            self.sent.append(json.loads(text))
+
+        async def close(self):
+            self.closed = True
+            self.q.put_nowait(None)
+
+    async def scenario():
+        # 1. Displaced host buffered frames cannot corrupt cache or end room
+        state = relay_server.RelayState()
+        real_bcast = relay_server.websockets.broadcast
+        bcasts = []
+        relay_server.websockets.broadcast = lambda targets, text: bcasts.append(
+            (list(targets), json.loads(text)))
+        try:
+            h1 = FakeWS()
+            # Keep h1 open across drop() to simulate buffered frames in flight
+            async def slow_close():
+                await asyncio.sleep(0.2)
+                h1.closed = True
+            h1.close = slow_close
+            h1.q.put_nowait(json.dumps({"type": "create", "meta": {}}))
+            task1 = asyncio.create_task(relay_server.handle(h1, state=state))
+            await asyncio.sleep(0.02)
+            c1, tok1 = h1.sent[0]["code"], h1.sent[0]["token"]
+            r1 = state.rooms[c1]
+            h1.q.put_nowait(json.dumps({
+                "type": "state", "ck": "state", "seq": 1, "pos": 10.0}))
+            await asyncio.sleep(0.02)
+            assert "state" in r1.cached
+            h2 = FakeWS([json.dumps({"type": "resume", "code": c1, "token": tok1})])
+            task2 = asyncio.create_task(relay_server.handle(h2, state=state))
+            await asyncio.sleep(0.02)
+            assert r1.host is h2
+            # Buffered stale state + end arrive on displaced h1 before close finishes
+            h1.q.put_nowait(json.dumps({
+                "type": "state", "ck": "state", "seq": 99, "pos": 999.0}))
+            h1.q.put_nowait(json.dumps({"type": "end"}))
+            await asyncio.wait_for(task1, timeout=1.0)
+            assert c1 in state.rooms and state.rooms[c1] is r1, "displaced host ended room"
+            assert json.loads(r1.cached["state"])["seq"] == 1, "displaced host overwrote cache"
+
+            # Clean up tasks
+            await h2.close()
+            await asyncio.gather(task2, return_exceptions=True)
+
+            # 2. end_room cancels expiry, clears cache/viewers, closes viewers
+            state3 = relay_server.RelayState()
+            v1, v2 = FakeWS(), FakeWS()
+            r3 = relay_server.Room("ABCD-EFGH", None, {}, None)
+            r3.viewers.update({v1, v2})
+            r3.cached["state"] = '{"type":"state"}'
+            r3.cached_bytes = len(r3.cached["state"])
+            expiry_task = asyncio.create_task(asyncio.sleep(60))
+            r3.expiry = expiry_task
+            state3.rooms[r3.code] = r3
+            bcasts.clear()
+            relay_server.end_room(r3, state3)
+            await asyncio.sleep(0.02)
+            assert r3.code not in state3.rooms
+            assert r3.cached == {} and r3.cached_bytes == 0
+            assert r3.viewers == set()
+            assert r3.expiry is None and expiry_task.cancelled()
+            assert v1.closed and v2.closed
+            assert bcasts and bcasts[-1][1] == {"type": "ended"}
+
+            # 3. Per-room cache byte cap
+            real_cap = relay_server.MAX_ROOM_CACHE_BYTES
+            relay_server.MAX_ROOM_CACHE_BYTES = 1000
+            try:
+                state4 = relay_server.RelayState()
+                h4 = FakeWS([json.dumps({"type": "create", "meta": {}})])
+                t4 = asyncio.create_task(relay_server.handle(h4, state=state4))
+                await asyncio.sleep(0.02)
+                r4 = state4.rooms[h4.sent[0]["code"]]
+                for i in range(6):
+                    h4.q.put_nowait(json.dumps({
+                        "type": "fp_chunk", "ck": f"fp_chunk_{i}",
+                        "i": i, "data": "A" * 300}))
+                h4.q.put_nowait(None)
+                await asyncio.wait_for(t4, timeout=1.0)
+                assert r4.cached_bytes <= 1000, r4.cached_bytes
+                assert len(r4.cached) < 6, len(r4.cached)
+            finally:
+                relay_server.MAX_ROOM_CACHE_BYTES = real_cap
+
+            # 4. Server-wide MAX_CONNS cap
+            state5 = relay_server.RelayState()
+            state5.conns = relay_server.MAX_CONNS
+            busy_ws = FakeWS()
+            await relay_server.handle(busy_ws, state=state5)
+            assert busy_ws.sent == [{"type": "error", "reason": "relay busy"}]
+            assert busy_ws.closed and state5.conns == relay_server.MAX_CONNS
+
+            # 5. Unauthenticated handshake timeout
+            state6 = relay_server.RelayState()
+            idle_ws = FakeWS()
+            t0 = time.monotonic()
+            await relay_server.handle(idle_ws, state=state6, handshake_timeout=0.15)
+            dt = time.monotonic() - t0
+            assert 0.1 <= dt < 1.0, dt
+            assert state6.conns == 0
+
+            # 6. MAX_ROOMS and MAX_VIEWERS limits
+            real_rooms, real_viewers = relay_server.MAX_ROOMS, relay_server.MAX_VIEWERS
+            relay_server.MAX_ROOMS, relay_server.MAX_VIEWERS = 1, 1
+            try:
+                state7 = relay_server.RelayState()
+                ha = FakeWS([json.dumps({"type": "create", "meta": {}})])
+                ta = asyncio.create_task(relay_server.handle(ha, state=state7))
+                await asyncio.sleep(0.02)
+                c7 = ha.sent[0]["code"]
+                hb = FakeWS([json.dumps({"type": "create", "meta": {}}), None])
+                await relay_server.handle(hb, state=state7)
+                assert hb.sent == [{"type": "error", "reason": "relay full"}]
+
+                va = FakeWS([json.dumps({"type": "join", "code": c7})])
+                tva = asyncio.create_task(relay_server.handle(va, state=state7))
+                await asyncio.sleep(0.02)
+                vb = FakeWS([json.dumps({"type": "join", "code": c7}), None])
+                await relay_server.handle(vb, state=state7)
+                assert vb.sent == [{"type": "error", "reason": "session full"}]
+
+                await va.close()
+                await ha.close()
+                await asyncio.gather(ta, tva, return_exceptions=True)
+            finally:
+                relay_server.MAX_ROOMS, relay_server.MAX_VIEWERS = real_rooms, real_viewers
+                for r in list(state.rooms.values()) + list(state4.rooms.values()) + list(state7.rooms.values()):
+                    if r.expiry:
+                        r.expiry.cancel()
+        finally:
+            relay_server.websockets.broadcast = real_bcast
+
+    asyncio.run(scenario())
+    print("hardening: displaced host, end_room cleanup, cache cap, MAX_CONNS, handshake timeout, limits")
+
+
 def main():
     check_cache_keys()
+    check_code_alphabet()
+    check_in_process_hardening()
+    port = free_port()
+    url = f"ws://127.0.0.1:{port}"
     relay = subprocess.Popen([sys.executable, "relay_server.py",
-                              "--port", str(PORT), "--host-grace", "2"])
+                              "--port", str(port), "--host-grace", "2"])
     try:
-        wait_for_relay(PORT)
+        wait_for_relay(port, proc=relay)
 
-        host = connect(URL)
+        host = connect(url)
         send(host, {"type": "create", "password": "swordfish",
                     "meta": {"title": "test film", "duration": 5400}})
         created = recv(host)
@@ -128,21 +313,21 @@ def main():
                     "utc": 123.0, "playing": True, "default_delay": 9})
 
         # wrong password rejected
-        v_bad = connect(URL)
+        v_bad = connect(url)
         send(v_bad, {"type": "join", "code": code, "password": "nope"})
         assert recv(v_bad)["reason"] == "wrong password"
         v_bad.close()
         print("wrong password: rejected")
 
         # unknown room rejected
-        v_lost = connect(URL)
+        v_lost = connect(url)
         send(v_lost, {"type": "join", "code": "XXXX-XXXX", "password": None})
         assert recv(v_lost)["reason"] == "no such session"
         v_lost.close()
         print("unknown room: rejected")
 
         # late joiner gets the cached fingerprint and state immediately
-        viewer = connect(URL)
+        viewer = connect(url)
         send(viewer, {"type": "join", "code": code, "password": "swordfish"})
         got = [recv(viewer) for _ in range(4)]
         kinds = sorted(m["type"] for m in got)
@@ -159,11 +344,14 @@ def main():
         assert recv(viewer)["type"] == "voice"
         print("live broadcast: state + voice reach the viewer")
 
-        # viewer -> host routing
+        # viewer -> host routing (verified + hello)
         send(viewer, {"type": "verified", "ok": True, "offset": 0.25})
         routed = recv(host)
         assert routed["type"] == "verified" and routed["ok"] is True
-        print("viewer->host routing: verified message delivered")
+        send(viewer, {"type": "hello", "name": "viewer-1"})
+        hello = recv(host)
+        assert hello["type"] == "hello" and hello["viewers"] == 1
+        print("viewer->host routing: verified and hello messages delivered")
 
         # malformed input is ignored, not fatal to the host's handler
         host.send("[1, 2, 3]")
@@ -186,11 +374,18 @@ def main():
         # a dropped host is 'away', not gone, and can resume with its token
         host.close()
         assert recv(viewer)["type"] == "host_away"
-        thief = connect(URL)
+        # a viewer joining while the host is away is told host_away=True
+        v_away = connect(url)
+        send(v_away, {"type": "join", "code": code, "password": "swordfish"})
+        got_away = [recv(v_away) for _ in range(4)]
+        joined_away = next(m for m in got_away if m["type"] == "joined")
+        assert joined_away["host_away"] is True, joined_away
+        v_away.close()
+        thief = connect(url)
         send(thief, {"type": "resume", "code": code, "token": "guess"})
         assert recv(thief)["type"] == "error"
         thief.close()
-        host = connect(URL)
+        host = connect(url)
         send(host, {"type": "resume", "code": code, "token": token})
         assert recv(host)["type"] == "resumed"
         assert recv(viewer)["type"] == "host_back"
@@ -204,12 +399,12 @@ def main():
         # half-open after a network blip, which keepalive takes 40 s to
         # notice. The session ends on any refusal, so the token displaces
         # that socket; a wrong token is still refused.
-        thief = connect(URL)
+        thief = connect(url)
         send(thief, {"type": "resume", "code": code, "token": "guess"})
         assert recv(thief) == {"type": "error", "reason": "cannot resume"}
         thief.close()
         stale = host
-        host = connect(URL)
+        host = connect(url)
         send(host, {"type": "resume", "code": code, "token": token})
         got = recv(host)
         assert got["type"] == "resumed", f"resume over a live socket: {got}"
@@ -232,10 +427,10 @@ def main():
         # ...and one that never answers the relay's close must not hold up
         # the resume: a client gives up on an attempt after 10 s, which is
         # also the relay's close timeout
-        quiet = quiet_link({"type": "resume", "code": code, "token": token})
+        quiet = quiet_link({"type": "resume", "code": code, "token": token}, port)
         assert recv(viewer)["type"] == "host_back"    # quiet holds the room
         host.close()
-        host = connect(URL)
+        host = connect(url)
         send(host, {"type": "resume", "code": code, "token": token})
         try:
             got = recv(host, timeout=3)
@@ -255,8 +450,45 @@ def main():
         assert got.get("seq") == 5, got
         print("unresponsive host socket: displaced without waiting on it")
 
+        # non-ASCII password/token must never crash handle() with TypeError
+        v_uni = connect(url)
+        send(v_uni, {"type": "join", "code": code, "password": "caf\u00e9"})
+        assert recv(v_uni) == {"type": "error", "reason": "wrong password"}
+        send(v_uni, {"type": "resume", "code": code, "token": "tok\u00e9n"})
+        assert recv(v_uni) == {"type": "error", "reason": "cannot resume"}
+        v_uni.close()
+
+        h_uni = connect(url)
+        send(h_uni, {"type": "create", "password": "caf\u00e9-\U0001f511", "meta": {}})
+        c_uni = recv(h_uni)["code"]
+        v_uni_bad = connect(url)
+        send(v_uni_bad, {"type": "join", "code": c_uni, "password": "cafe"})
+        assert recv(v_uni_bad) == {"type": "error", "reason": "wrong password"}
+        v_uni_bad.close()
+        v_uni_ok = connect(url)
+        send(v_uni_ok, {"type": "join", "code": c_uni, "password": "caf\u00e9-\U0001f511"})
+        assert recv(v_uni_ok)["type"] == "joined"
+        send(h_uni, {"type": "end"})
+        assert recv(v_uni_ok, timeout=2)["type"] == "ended"
+        v_uni_ok.close()
+        h_uni.close()
+        print("non-ASCII auth: UTF-8 passwords and tokens handled without TypeError")
+
+        # auth brute-force: MAX_AUTH_FAILS wrong guesses close the socket
+        brute = connect(url)
+        for _ in range(relay_server.MAX_AUTH_FAILS):
+            send(brute, {"type": "join", "code": code, "password": "wrong"})
+            assert recv(brute)["reason"] == "wrong password"
+        try:
+            extra = recv(brute, timeout=3)
+            raise AssertionError(f"brute-force socket stayed open: {extra}")
+        except ConnectionClosed:
+            pass
+        brute.close()
+        print("auth brute-force: connection closed after MAX_AUTH_FAILS attempts")
+
         # a late joiner after all that: cache holds only the known keys
-        late = connect(URL)
+        late = connect(url)
         send(late, {"type": "join", "code": code, "password": "swordfish"})
         kinds = sorted(recv(late)["type"] for _ in range(4))
         assert kinds == ["fp_chunk", "fp_meta", "joined", "state"], kinds
@@ -277,22 +509,27 @@ def main():
         viewer.close()
         print("teardown: grace period expired -> viewers told it ended")
 
-        # a host that says "end" ends it immediately
-        host = connect(URL)
+        # a host that says "end" ends it immediately and closes viewer sockets
+        host = connect(url)
         send(host, {"type": "create", "password": None, "meta": {}})
         code2 = recv(host)["code"]
-        v2 = connect(URL)
+        v2 = connect(url)
         send(v2, {"type": "join", "code": code2, "password": None})
         assert recv(v2)["type"] == "joined"
         send(host, {"type": "end"})
         assert recv(v2, timeout=2)["type"] == "ended"
+        try:
+            extra = recv(v2, timeout=2)
+            raise AssertionError(f"viewer socket stayed open after end: {extra}")
+        except ConnectionClosed:
+            pass
         v2.close()
         host.close()
-        print("explicit end: viewers told at once")
+        print("explicit end: viewers told at once and closed")
 
         print("RELAY TEST PASSED")
     finally:
-        relay.terminate()
+        stop_proc(relay)
 
 
 if __name__ == "__main__":

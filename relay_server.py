@@ -26,23 +26,41 @@ import asyncio
 import json
 import re
 import secrets
-import string
+import time
 
 import websockets
 
 MAX_MSG = 512 * 1024          # largest single frame (film fingerprint chunk)
 MAX_VIEWERS = 5000
 MAX_ROOMS = 10000
+MAX_CONNS = 2000              # server-wide active connection cap
 MAX_FP_CHUNKS = 256           # 256 x 16384 words is a 290-hour film
+MAX_ROOM_CACHE_BYTES = 16 * 1024 * 1024  # 256 x 44 KB base64 chunks is ~11.5 MB
+HANDSHAKE_TIMEOUT = 15.0      # seconds to create, join, or resume
+MAX_AUTH_FAILS = 5            # failed join/resume attempts before closing
+AUTH_FAIL_DELAY = 0.1         # brief backoff step per failed auth attempt
 HOST_GRACE = 60.0
-CODE_ALPHABET = string.ascii_uppercase + "23456789"  # no 0/O/1/I
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I
 # ASCII digits only, at most three of them: \d would also take Unicode
 # digits, and an unbounded run lets leading zeros spell one chunk number
 # endlessly many ways.
 _CHUNK_KEY = re.compile(r"fp_chunk_([0-9]{1,3})")
 
-rooms = {}  # code -> Room
-closing = set()  # close handshakes of displaced host sockets, in flight
+
+class RelayState:
+    """Mutable state for one relay instance (rooms, in-flight closes, and
+    active connection count), kept separate per server so overlapping
+    LocalRelay threads never share or wipe each other's rooms."""
+
+    def __init__(self):
+        self.rooms = {}          # code -> Room
+        self.closing = set()     # close handshakes of displaced/ended sockets
+        self.conns = 0
+
+
+_default_state = RelayState()
+rooms = _default_state.rooms
+closing = _default_state.closing
 
 
 class Room:
@@ -54,14 +72,29 @@ class Room:
         self.token = secrets.token_urlsafe(18)
         self.viewers = set()
         self.cached = {}   # last state / film-fingerprint msgs for late joiners
+        self.cached_bytes = 0
         self.expiry = None
 
 
-def make_code():
+def _raw_bytes(raw):
+    return len(raw.encode("utf-8")) if isinstance(raw, str) else len(raw)
+
+
+def _same_secret(a, b):
+    """Constant-time string comparison safe for non-ASCII UTF-8 strings
+    (secrets.compare_digest rejects non-ASCII str with TypeError)."""
+    return secrets.compare_digest(
+        a.encode("utf-8", "surrogatepass"),
+        b.encode("utf-8", "surrogatepass"),
+    )
+
+
+def make_code(state=None):
+    state = _default_state if state is None else state
     while True:
         code = "-".join("".join(secrets.choice(CODE_ALPHABET) for _ in range(4))
                         for _ in range(2))
-        if code not in rooms:
+        if code not in state.rooms:
             return code
 
 
@@ -97,33 +130,71 @@ def cache_key(msg, t):
     return None
 
 
-def end_room(room):
-    if rooms.get(room.code) is room:
-        del rooms[room.code]
-    broadcast(room, json.dumps({"type": "ended"}))
+def end_room(room, state=None):
+    state = _default_state if state is None else state
+    if state.rooms.get(room.code) is room:
+        del state.rooms[room.code]
+    if room.expiry is not None:
+        try:
+            cur = asyncio.current_task()
+        except RuntimeError:
+            cur = None
+        if room.expiry is not cur:
+            room.expiry.cancel()
+        room.expiry = None
+    viewers = list(room.viewers)
+    room.viewers.clear()
+    room.cached.clear()
+    room.cached_bytes = 0
+    if viewers:
+        websockets.broadcast(viewers, json.dumps({"type": "ended"}))
+        for v in viewers:
+            drop(v, state)
 
 
-async def expire(room, grace):
+async def expire(room, grace, state=None):
     await asyncio.sleep(grace)
     if room.host is None:
-        end_room(room)
+        end_room(room, state)
 
 
-def drop(ws):
-    """Close a displaced host socket without waiting for it. A dead peer
-    never answers the close handshake, so awaiting it would hold up the
-    new host's resume for the whole close timeout (10 s) - as long as the
-    client waits for that reply before giving up on the attempt."""
+def drop(ws, state=None):
+    """Close a socket without waiting for it. A dead peer never answers
+    the close handshake, so awaiting it would hold up a new host's resume
+    for the whole close timeout (10 s) - as long as the client waits for
+    that reply before giving up on the attempt."""
+    state = _default_state if state is None else state
     task = asyncio.ensure_future(ws.close())
-    closing.add(task)                  # the loop only holds tasks weakly
-    task.add_done_callback(closing.discard)
+    state.closing.add(task)            # the loop only holds tasks weakly
+    task.add_done_callback(state.closing.discard)
 
 
-async def handle(ws, grace=HOST_GRACE):
+async def handle(ws, grace=HOST_GRACE, state=None,
+                 handshake_timeout=HANDSHAKE_TIMEOUT):
+    state = _default_state if state is None else state
+    if state.conns >= MAX_CONNS:
+        await send(ws, {"type": "error", "reason": "relay busy"})
+        await ws.close()
+        return
+    state.conns += 1
     role, room = None, None
+    auth_fails = 0
+    handshake_deadline = time.monotonic() + handshake_timeout
     try:
-        async for raw in ws:
-            if len(raw) > MAX_MSG:
+        while True:
+            try:
+                if role is None:
+                    left = handshake_deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    raw = await asyncio.wait_for(ws.recv(), timeout=left)
+                else:
+                    raw = await ws.recv()
+            except (websockets.ConnectionClosed, asyncio.TimeoutError):
+                break
+
+            raw_size = _raw_bytes(raw)
+            if raw_size > MAX_MSG:
                 continue
             try:
                 msg = json.loads(raw)
@@ -136,22 +207,28 @@ async def handle(ws, grace=HOST_GRACE):
                 continue
 
             if t == "create" and role is None:
-                if len(rooms) >= MAX_ROOMS:
+                if len(state.rooms) >= MAX_ROOMS:
                     await send(ws, {"type": "error", "reason": "relay full"})
                     continue
                 meta = msg.get("meta")
-                room = Room(make_code(), msg.get("password") or None,
+                raw_pw = msg.get("password")
+                password = str(raw_pw) if raw_pw else None
+                room = Room(make_code(state), password,
                             meta if isinstance(meta, dict) else {}, ws)
-                rooms[room.code] = room
+                state.rooms[room.code] = room
                 role = "host"
                 await send(ws, {"type": "created", "code": room.code,
                                 "token": room.token})
 
             elif t == "resume" and role is None:
-                r = rooms.get(str(msg.get("code", "")).strip().upper())
-                if r is None or not secrets.compare_digest(
+                r = state.rooms.get(str(msg.get("code", "")).strip().upper())
+                if r is None or not _same_secret(
                         str(msg.get("token", "")), r.token):
+                    auth_fails += 1
                     await send(ws, {"type": "error", "reason": "cannot resume"})
+                    if auth_fails >= MAX_AUTH_FAILS:
+                        break
+                    await asyncio.sleep(AUTH_FAIL_DELAY * auth_fails)
                 else:
                     # A host socket still registered here is stale: the
                     # host has reconnected, typically after a blip left the
@@ -165,19 +242,29 @@ async def handle(ws, grace=HOST_GRACE):
                     if room.expiry:
                         room.expiry.cancel()
                         room.expiry = None
-                    if old is not None:
-                        drop(old)
+                    if old is not None and old is not ws:
+                        drop(old, state)
                     await send(ws, {"type": "resumed", "code": room.code})
                     broadcast(room, json.dumps({"type": "host_back"}))
                     await send(ws, {"type": "viewers", "n": len(room.viewers)})
 
             elif t == "join" and role is None:
                 code = str(msg.get("code", "")).strip().upper()
-                r = rooms.get(code)
+                r = state.rooms.get(code)
+                raw_pw = msg.get("password")
+                given_pw = str(raw_pw) if raw_pw is not None else ""
                 if r is None:
+                    auth_fails += 1
                     await send(ws, {"type": "error", "reason": "no such session"})
-                elif r.password and msg.get("password") != r.password:
+                    if auth_fails >= MAX_AUTH_FAILS:
+                        break
+                    await asyncio.sleep(AUTH_FAIL_DELAY * auth_fails)
+                elif r.password and not _same_secret(given_pw, r.password):
+                    auth_fails += 1
                     await send(ws, {"type": "error", "reason": "wrong password"})
+                    if auth_fails >= MAX_AUTH_FAILS:
+                        break
+                    await asyncio.sleep(AUTH_FAIL_DELAY * auth_fails)
                 elif len(r.viewers) >= MAX_VIEWERS:
                     await send(ws, {"type": "error", "reason": "session full"})
                 else:
@@ -186,43 +273,61 @@ async def handle(ws, grace=HOST_GRACE):
                     await send(ws, {"type": "joined", "meta": room.meta,
                                     "viewers": len(room.viewers),
                                     "host_away": room.host is None})
-                    for cached in list(room.cached.values()):
-                        await ws.send(cached)
+                    try:
+                        for cached in list(room.cached.values()):
+                            await ws.send(cached)
+                    except websockets.ConnectionClosed:
+                        break
                     await send(room.host, {"type": "viewers",
                                            "n": len(room.viewers)})
 
-            elif role == "host" and room is not None:
+            elif role == "host" and room is not None and room.host is ws:
                 if t == "end":
-                    end_room(room)
+                    end_room(room, state)
                     room = None
                     break
                 # host messages flow to every viewer; cache the ones a late
                 # joiner needs (current state, film fingerprint chunks)
                 key = cache_key(msg, t)
                 if key:
-                    room.cached[key] = raw
+                    old_raw = room.cached.get(key)
+                    old_size = 0 if old_raw is None else _raw_bytes(old_raw)
+                    if room.cached_bytes - old_size + raw_size <= MAX_ROOM_CACHE_BYTES:
+                        room.cached[key] = raw
+                        room.cached_bytes += raw_size - old_size
                 broadcast(room, raw)
 
+            elif role == "host" and room is not None:
+                break
+
             elif role == "viewer" and room is not None:
+                if state.rooms.get(room.code) is not room:
+                    break
                 # viewer -> host only (verification results, hellos)
                 if t in ("verified", "hello"):
                     await send(room.host, msg | {"viewers": len(room.viewers)})
     finally:
+        state.conns -= 1
         if room is not None:
             if role == "host" and room.host is ws:
                 room.host = None
-                if rooms.get(room.code) is room:
+                if state.rooms.get(room.code) is room:
                     broadcast(room, json.dumps({"type": "host_away"}))
-                    room.expiry = asyncio.ensure_future(expire(room, grace))
+                    room.expiry = asyncio.ensure_future(expire(room, grace, state))
             elif role == "viewer":
+                was_in = ws in room.viewers
                 room.viewers.discard(ws)
-                await send(room.host, {"type": "viewers",
-                                       "n": len(room.viewers)})
+                if was_in and state.rooms.get(room.code) is room:
+                    await send(room.host, {"type": "viewers",
+                                           "n": len(room.viewers)})
 
 
-async def main(port, grace=HOST_GRACE, host="0.0.0.0"):
+async def main(port, grace=HOST_GRACE, host="0.0.0.0", state=None):
+    state = _default_state if state is None else state
+
     async def handler(ws):
-        await handle(ws, grace)
+        await handle(ws, grace, state=state)
+
     async with websockets.serve(handler, host, port, max_size=MAX_MSG):
         print(f"StreamSync relay listening on {'' if host == '0.0.0.0' else host}:{port}")
         await asyncio.Future()

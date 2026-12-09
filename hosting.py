@@ -20,17 +20,21 @@ a worker thread, and Leave and quit stop it.
 
 import asyncio
 import hashlib
+import http.client
 import json
 import os
 import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 
@@ -50,6 +54,7 @@ EXE = "cloudflared.exe" if sys.platform == "win32" else "cloudflared"
 APPROX_MB = 52 if sys.platform == "win32" else 20
 VIEWERS = 200                      # a quick tunnel's connections, all viewers'
 TUNNEL_TIMEOUT = 45.0
+MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024   # cap cloudflared download size
 STALE_DAYS = 270                   # an own copy this old is fetched afresh
 OWN_ONLY_ENV = "STREAMSYNC_OWN_CLOUDFLARED"   # "1": ignore installed copies
 
@@ -184,6 +189,43 @@ def latest_release():
         raise DownloadError(f"could not read Cloudflare's releases on GitHub ({_short(e)})")
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Disallow HTTPS->HTTP downgrades and non-HTTPS redirect targets."""
+
+    def __init__(self, allow_loopback_http=False):
+        self._allow_loopback_http = allow_loopback_http
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        old_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        new_parts = urllib.parse.urlsplit(resolved)
+        new_scheme = new_parts.scheme.lower()
+        if old_scheme == "https" and new_scheme != "https":
+            raise DownloadError("the download redirected away from HTTPS")
+        if new_scheme != "https" and not (
+                self._allow_loopback_http and new_scheme == "http"
+                and new_parts.hostname in ("127.0.0.1", "::1")):
+            raise DownloadError("the download redirected to a non-HTTPS address")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _open_download(req, allow_loopback_http=False, timeout=60):
+    """Open a download URL through netcerts' verified roots while blocking
+    HTTPS-to-HTTP downgrade redirects."""
+    def open_with(ctx):
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ctx),
+            _SafeRedirectHandler(allow_loopback_http=allow_loopback_http),
+        )
+        try:
+            return opener.open(req, timeout=timeout)
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, ssl.SSLError):
+                raise e.reason from e
+            raise
+    return netcerts.verified(open_with)
+
+
 def download(progress=None, dest=None, release=None, check_signature=None):
     """Fetch the latest cloudflared into `dest` (StreamSync's own folder),
     checked against the SHA-256 the release publishes and for Cloudflare's
@@ -204,42 +246,66 @@ def download(progress=None, dest=None, release=None, check_signature=None):
         raise DownloadError("Cloudflare's release lists no checksum for it, so it was "
                             "not downloaded")
     want = digest[len("sha256:"):].lower()
-    os.makedirs(dest, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="download-", dir=dest)
+    url = str(asset.get("browser_download_url") or "")
+    allow_loopback_http = release is not None
+    parts = urllib.parse.urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme != "https" and not (
+            allow_loopback_http and scheme == "http"
+            and parts.hostname in ("127.0.0.1", "::1")):
+        raise DownloadError("the download address is not HTTPS")
+    try:
+        os.makedirs(dest, exist_ok=True)
+        work = tempfile.mkdtemp(prefix="download-", dir=dest)
+    except OSError as e:
+        raise DownloadError(f"could not prepare the download folder ({_short(e)})")
     try:
         got = os.path.join(work, name)
         h, done = hashlib.sha256(), 0
         try:
-            req = urllib.request.Request(asset["browser_download_url"], headers=_UA)
-            with netcerts.urlopen(req, timeout=60) as r, open(got, "wb") as f:
+            req = urllib.request.Request(url, headers=_UA)
+            with _open_download(req, allow_loopback_http=allow_loopback_http,
+                                timeout=60) as r, open(got, "wb") as f:
                 total = int(r.headers.get("Content-Length") or asset.get("size") or 0)
+                if total < 0 or total > MAX_DOWNLOAD_BYTES:
+                    raise DownloadError("the download is larger than expected")
                 while True:
                     chunk = r.read(1 << 16)
                     if not chunk:
                         break
+                    done += len(chunk)
+                    if done > MAX_DOWNLOAD_BYTES:
+                        raise DownloadError("the download is larger than expected")
                     f.write(chunk)
                     h.update(chunk)
-                    done += len(chunk)
                     if progress is not None:
                         progress(done, total)
-        except OSError as e:
+        except DownloadError:
+            raise
+        except (OSError, http.client.HTTPException, ValueError) as e:
             raise DownloadError(f"the download failed ({_short(e)})")
         if h.hexdigest() != want:
             raise DownloadError("the download did not match Cloudflare's published "
                                 "checksum, so it was thrown away")
         exe = os.path.join(work, EXE)
-        if name.endswith(".tgz"):
-            _extract(got, exe)
-        else:
-            os.replace(got, exe)
-        if sys.platform != "win32":
-            os.chmod(exe, 0o755)
+        try:
+            if name.endswith(".tgz"):
+                _extract(got, exe)
+            else:
+                os.replace(got, exe)
+            if sys.platform != "win32":
+                os.chmod(exe, 0o755)
+        except OSError as e:
+            raise DownloadError(f"could not prepare cloudflared ({_short(e)})")
         (check_signature or verify_signature)(exe)
         version = version_of(exe)
         if version is None:
             raise DownloadError("the downloaded cloudflared does not run")
         final = os.path.join(dest, EXE)
-        os.replace(exe, final)
+        try:
+            os.replace(exe, final)
+        except OSError as e:
+            raise DownloadError(f"could not save cloudflared ({_short(e)})")
         return final, version
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -258,6 +324,37 @@ def _extract(tgz, out):
                 shutil.copyfileobj(src, f)
     except (tarfile.TarError, OSError) as e:
         raise DownloadError(f"the archive could not be read ({_short(e)})")
+
+
+def _subject_rdns(subject):
+    """Split a .NET X509Certificate2.Subject string into comma-delimited RDN
+    fields, respecting double-quoted values containing commas (such as
+    CN="Cloudflare, Inc.")."""
+    rdns, cur, in_quote = [], [], False
+    i, n = 0, len(subject or "")
+    while i < n:
+        ch = subject[i]
+        if ch == '"':
+            if in_quote and i + 1 < n and subject[i + 1] == '"':
+                cur.append('""')
+                i += 2
+                continue
+            in_quote = not in_quote
+            cur.append(ch)
+        elif ch == "," and not in_quote:
+            field = "".join(cur).strip()
+            if field:
+                rdns.append(field)
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if in_quote:
+        return []
+    field = "".join(cur).strip()
+    if field:
+        rdns.append(field)
+    return rdns
 
 
 def verify_signature(path, plat=None):
@@ -280,7 +377,8 @@ def verify_signature(path, plat=None):
             # the check itself did not run: say so, rather than blame the file
             raise DownloadError("Windows could not check its signature, so it was "
                                 "thrown away", detail=error)
-        ok = status == "Valid" and signer.startswith(WIN_SIGNER)
+        cns = [r for r in _subject_rdns(signer) if r.upper().startswith("CN=")]
+        ok = status == "Valid" and cns == [WIN_SIGNER]
     else:
         return
     if not ok:
@@ -342,6 +440,9 @@ class LocalRelay:
     def __init__(self):
         self.port = None
         self.address = None          # (host, port) it listens on
+        self._state = relay_server.RelayState()
+        self._lock = threading.Lock()
+        self._stop_flag = threading.Event()
         self._loop = self._stopped = self._thread = None
 
     def start(self, timeout=10.0):
@@ -350,7 +451,8 @@ class LocalRelay:
         def run():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)     # this thread's, for the relay's own calls
-            self._loop = loop
+            with self._lock:
+                self._loop = loop
             try:
                 loop.run_until_complete(self._serve(ready))
             except Exception as e:
@@ -364,38 +466,52 @@ class LocalRelay:
                     task.cancel()
                 if left:
                     loop.run_until_complete(asyncio.gather(*left, return_exceptions=True))
+                self._state.closing.clear()
                 loop.close()
 
-        self._thread = threading.Thread(target=run, daemon=True, name="relay")
-        self._thread.start()
+        with self._lock:
+            if self._stop_flag.is_set():
+                raise RuntimeError("the relay did not start (stopped)")
+            self._thread = threading.Thread(target=run, daemon=True, name="relay")
+            self._thread.start()
         if not ready.wait(timeout) or failed or self.port is None:
+            stopped = self._stop_flag.is_set()
             self.stop()
-            why = _short(failed[0]) if failed else "it timed out"
+            why = (_short(failed[0]) if failed
+                   else "stopped" if stopped
+                   else "it timed out")
             raise RuntimeError(f"the relay did not start ({why})")
         return self.port
 
     async def _serve(self, ready):
-        self._stopped = asyncio.Event()
+        with self._lock:
+            if self._stop_flag.is_set():
+                return
+            self._stopped = asyncio.Event()
 
         async def handler(ws):
-            await relay_server.handle(ws)
+            await relay_server.handle(ws, state=self._state)
 
-        async with serve(handler, "127.0.0.1", 0, max_size=relay_server.MAX_MSG) as server:
-            self.address = next(iter(server.sockets)).getsockname()[:2]
-            self.port = self.address[1]
-            ready.set()
-            await self._stopped.wait()
-        relay_server.rooms.clear()
+        try:
+            async with serve(handler, "127.0.0.1", 0, max_size=relay_server.MAX_MSG) as server:
+                self.address = next(iter(server.sockets)).getsockname()[:2]
+                self.port = self.address[1]
+                ready.set()
+                await self._stopped.wait()
+        finally:
+            self._state.rooms.clear()
 
     def stop(self):
-        loop, stopped = self._loop, self._stopped
+        with self._lock:
+            self._stop_flag.set()
+            loop, stopped, thread = self._loop, self._stopped, self._thread
         if loop is not None and stopped is not None:
             try:
                 loop.call_soon_threadsafe(stopped.set)
             except RuntimeError:
                 pass                 # its loop has ended already
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join(5)
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(5)
 
 
 class QuickTunnel:
@@ -409,24 +525,38 @@ class QuickTunnel:
         self.proc = None
         self.lines = deque(maxlen=40)
         self.on_exit = None          # it ended by itself (called from its reader)
+        self._lock = threading.Lock()
         self._registered = threading.Event()
+        self._ready = threading.Event()
         self._ended = threading.Event()
         self._stopping = False
+        self._reader_started = False
 
     def start(self, timeout=TUNNEL_TIMEOUT):
         # exe: cloudflared's path - or a command as a list (the tests' stand-in)
         cmd = list(self.exe) if isinstance(self.exe, (list, tuple)) else [self.exe]
-        self.proc = subprocess.Popen(
+        with self._lock:
+            if self._stopping:
+                raise Cancelled()
+        proc = subprocess.Popen(
             cmd + ["tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.port}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
-        if self._stopping:           # stopped while it was being started
+        with self._lock:
+            self.proc = proc
+            stopping = self._stopping
+            if not stopping:
+                self._reader_started = True
+                threading.Thread(target=self._read, daemon=True, name="cloudflared").start()
+        if stopping:                 # stopped while it was being started
             self.stop()
             raise Cancelled()
-        threading.Thread(target=self._read, daemon=True, name="cloudflared").start()
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if self._registered.wait(0.2) and self.url:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if self._ready.wait(min(0.2, left)):
                 return self.url
             if self._ended.is_set():
                 break
@@ -435,18 +565,30 @@ class QuickTunnel:
         raise RuntimeError(why)
 
     def _read(self):
-        for line in self.proc.stdout:
-            line = line.rstrip()
-            self.lines.append(line)
-            if self.url is None:
-                m = _URL.search(line)
-                if m:
-                    self.url = m.group(0)
-            if "Registered tunnel connection" in line:
-                self._registered.set()
-        self.proc.wait()
+        p = self.proc
+        try:
+            for line in p.stdout:
+                line = line.rstrip()
+                self.lines.append(line)
+                if self.url is None:
+                    m = _URL.search(line)
+                    if m:
+                        self.url = m.group(0)
+                if "Registered tunnel connection" in line:
+                    self._registered.set()
+                if self.url is not None and self._registered.is_set():
+                    self._ready.set()
+        finally:
+            if p.stdout is not None:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass
+        p.wait()
         self._ended.set()
-        if not self._stopping and self.on_exit is not None:
+        with self._lock:
+            stopping = self._stopping
+        if not stopping and self.on_exit is not None:
             self.on_exit()
 
     def _why(self, timeout):
@@ -459,19 +601,29 @@ class QuickTunnel:
                 "be blocking cloudflared")
 
     def alive(self):
-        return self.proc is not None and self.proc.poll() is None
+        with self._lock:
+            p = self.proc
+        return p is not None and p.poll() is None
 
     def stop(self):
-        self._stopping = True
-        p = self.proc
-        if p is None or p.poll() is not None:
+        with self._lock:
+            self._stopping = True
+            p = self.proc
+            reader_started = self._reader_started
+        if p is None:
             return
-        p.terminate()
-        try:
-            p.wait(3)                # it may wait on open connections to close
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait(5)
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(3)                # it may wait on open connections to close
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(5)
+        if not reader_started and p.stdout is not None:
+            try:
+                p.stdout.close()
+            except OSError:
+                pass
 
 
 def wait_for_name(name, timeout=20.0, cancelled=lambda: False):
@@ -518,7 +670,11 @@ class Hosting:
     def start(self, exe, say=lambda text: None):
         self._check()                    # stopped before it began: start nothing
         say("Starting the relay on this computer...")
-        port = self.relay.start()
+        try:
+            port = self.relay.start()
+        except RuntimeError:
+            self._check()            # stopped meanwhile: say so, not why it broke
+            raise
         self.local_url = f"ws://127.0.0.1:{port}"
         self._check()
         say("Opening a free Cloudflare tunnel - a few seconds...")
@@ -563,10 +719,12 @@ class Hosting:
         self._cancelled.set()
         t = self.tunnel
         if t is not None:
-            t._stopping = True
-            if t.alive():
+            with t._lock:
+                t._stopping = True
+                p = t.proc
+            if p is not None and p.poll() is None:
                 try:
-                    t.proc.kill()
+                    p.kill()
                 except OSError:
                     pass
 

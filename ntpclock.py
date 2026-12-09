@@ -5,15 +5,18 @@ timestamp everything in corrected UTC, so a host hint like "position
 5017.2 at T" means the same instant on every machine. The system clock is
 never changed - we only measure how far off it is.
 
-The correction is measured against the monotonic clock, not time.time():
+The correction is measured against time.perf_counter(), not time.time():
 the OS's own time service steps the system clock whenever it decides it
 has drifted, and a correction measured against the old system time was
-wrong by exactly that step for the rest of the session. The monotonic
-clock never steps, but its rate is only as good as the machine's crystal
-(tens of ppm - a few hundred ms over a two-hour film), so sessions call
-resync_every() to re-measure periodically.
+wrong by exactly that step for the rest of the session. perf_counter()
+never steps and avoids Windows' 15.6 ms monotonic() quantization, so
+audio and player timestamps convert directly without jitter. Its rate is
+only as good as the machine's crystal (tens of ppm - a few hundred ms
+over a two-hour film), so sessions call resync_every() to re-measure
+periodically.
 """
 
+import os
 import socket
 import struct
 import threading
@@ -24,25 +27,90 @@ NTP_EPOCH_DELTA = 2208988800  # seconds between 1900 (NTP) and 1970 (Unix)
 RESYNC_INTERVAL = 600.0
 
 
-def _query(server, timeout=2.0):
+def _ntp_to_unix(sec, frac):
+    """Convert a 32.32 NTP timestamp to Unix seconds, handling the RFC 4330
+    Era 0 -> Era 1 rollover (Feb 2036: MSB 0 maps to 2036-2104)."""
+    if sec < 0x80000000:
+        sec += 2**32
+    return sec - NTP_EPOCH_DELTA + frac / 2**32
+
+
+def _order_addrs(infos):
+    """Deduplicate and interleave address families (e.g. IPv6 and IPv4),
+    preserving resolver order within each family so a blackholed family
+    still reaches the other within the same query timeout."""
+    seen, buckets = set(), {}
+    for info in infos:
+        key = (info[0], info[4])
+        if key in seen:
+            continue
+        seen.add(key)
+        buckets.setdefault(info[0], []).append(info)
+    ordered = []
+    groups = list(buckets.values())
+    while groups:
+        nxt = []
+        for g in groups:
+            ordered.append(g.pop(0))
+            if g:
+                nxt.append(g)
+        groups = nxt
+    return ordered
+
+
+def _query(server, timeout=2.0, port=123):
     """One SNTP exchange. Returns (offset_s, roundtrip_s), where offset
-    maps time.monotonic() to UTC: utc = monotonic() + offset."""
-    packet = b"\x1b" + 47 * b"\x00"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.settimeout(timeout)
-        t0 = time.monotonic()
-        s.sendto(packet, (server, 123))
-        data, _ = s.recvfrom(512)
-        t3 = time.monotonic()
-    if len(data) < 48:
-        raise OSError("short NTP response")
-    # receive (t1) and transmit (t2) timestamps from the server
-    sec1, frac1 = struct.unpack("!II", data[32:40])
-    sec2, frac2 = struct.unpack("!II", data[40:48])
-    t1 = sec1 - NTP_EPOCH_DELTA + frac1 / 2**32
-    t2 = sec2 - NTP_EPOCH_DELTA + frac2 / 2**32
-    offset = ((t1 - t0) + (t2 - t3)) / 2
-    return offset, (t3 - t0) - (t2 - t1)
+    maps time.perf_counter() to UTC: utc = perf_counter() + offset."""
+    infos = _order_addrs(socket.getaddrinfo(server, port, type=socket.SOCK_DGRAM))
+    if not infos:
+        raise OSError(f"could not resolve NTP server {server!r}")
+    deadline = time.monotonic() + timeout
+    last_err = TimeoutError("NTP query timed out")
+    for i, (af, socktype, proto, _, sockaddr) in enumerate(infos):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        per_try = left / (len(infos) - i)
+        tx_nonce = os.urandom(8)
+        packet = b"\x1b" + 39 * b"\x00" + tx_nonce
+        try:
+            with socket.socket(af, socktype, proto) as s:
+                s.settimeout(per_try)
+                s.connect(sockaddr)
+                t0 = time.perf_counter()
+                s.send(packet)
+                data = s.recv(512)
+                t3 = time.perf_counter()
+            if len(data) < 48:
+                raise OSError("short NTP response")
+            li = data[0] >> 6
+            mode = data[0] & 7
+            stratum = data[1]
+            if li == 3:
+                raise OSError("NTP server unsynchronized")
+            if mode != 4:
+                raise OSError(f"unexpected NTP mode {mode}")
+            if stratum == 0 or stratum > 15:
+                raise OSError(f"invalid NTP stratum {stratum}")
+            if data[24:32] != tx_nonce:
+                raise OSError("NTP originate timestamp mismatch")
+            # receive (t1) and transmit (t2) timestamps from the server
+            sec1, frac1 = struct.unpack("!II", data[32:40])
+            sec2, frac2 = struct.unpack("!II", data[40:48])
+            if sec1 == 0 or sec2 == 0:
+                raise OSError("zero NTP server timestamp")
+            t1 = _ntp_to_unix(sec1, frac1)
+            t2 = _ntp_to_unix(sec2, frac2)
+            if t2 < t1:
+                raise OSError("NTP transmit timestamp precedes receive")
+            rtt = (t3 - t0) - (t2 - t1)
+            if rtt < 0:
+                raise OSError("negative NTP roundtrip time")
+            offset = ((t1 - t0) + (t2 - t3)) / 2
+            return offset, rtt
+        except OSError as e:
+            last_err = e
+    raise last_err
 
 
 class SharedClock:
@@ -51,7 +119,7 @@ class SharedClock:
 
     def __init__(self, query=_query):
         self._query = query
-        self.offset = time.time() - time.monotonic()   # until measured
+        self.offset = time.time() - time.perf_counter()   # until measured
         self.synced = False
         self.uncertainty = None
         self._stop = threading.Event()
@@ -90,12 +158,12 @@ class SharedClock:
         self._stop.set()
 
     def utc(self):
-        return time.monotonic() + self.offset
+        return time.perf_counter() + self.offset
 
     def perf_to_utc(self, perf):
         """UTC of a time.perf_counter() reading - how audio and player
         timestamps, which are perf_counter-based, join the shared clock."""
-        return self.utc() - (time.perf_counter() - perf)
+        return perf + self.offset
 
     def utc_to_perf(self, utc):
-        return time.perf_counter() - (self.utc() - utc)
+        return utc - self.offset

@@ -8,8 +8,10 @@ Run: python test_tunnel.py
 """
 
 import hashlib
+import http.client
 import io
 import json
+import urllib.request
 import os
 import queue
 import shutil
@@ -39,6 +41,14 @@ if mode == "fail":
     say("2026-10-22T08:15:21Z ERR failed to request quick Tunnel: 429 Too Many Requests")
     sys.exit(1)
 if mode == "silent":
+    time.sleep(60)
+if mode == "reg_first":
+    say("2026-10-22T08:15:21Z INF Registered tunnel connection connIndex=0 location=lax05 protocol=quic")
+    time.sleep(0.3)
+    say("2026-10-22T08:15:22Z INF |  https://fake-able-mind-words.trycloudflare.com    |")
+    time.sleep(60)
+if mode == "reg_no_url":
+    say("2026-10-22T08:15:21Z INF Registered tunnel connection connIndex=0 location=lax05 protocol=quic")
     time.sleep(60)
 say("2026-10-22T08:15:20Z INF Requesting new quick Tunnel on trycloudflare.com...")
 say("2026-10-22T08:15:22Z INF +----------------------------------------------------+")
@@ -214,10 +224,95 @@ def downloading():
         def refuse(p):
             raise hosting.DownloadError("it is not signed by Cloudflare, so it was thrown away")
         fails("not signed by Cloudflare", release=release(), check=refuse)
+
+        # Non-HTTPS non-loopback URL rejected
+        bad_url_rel = release()
+        bad_url_rel["assets"][0]["browser_download_url"] = "http://example.com/cloudflared"
+        fails("not HTTPS", release=bad_url_rel)
+
+        # HTTPS -> HTTP downgrade redirect rejected
+        handler = hosting._SafeRedirectHandler(allow_loopback_http=True)
+        try:
+            handler.redirect_request(
+                urllib.request.Request("https://github.com/cloudflare/cloudflared"),
+                None, 302, "Found", {}, "http://127.0.0.1/downgrade")
+            raise AssertionError("HTTPS->HTTP redirect was allowed")
+        except hosting.DownloadError as e:
+            assert "HTTPS" in str(e), e
+
+        # version_of returning None raises DownloadError
+        hosting.version_of = lambda p, timeout=20: None
+        fails("does not run", release=release())
+        hosting.version_of = lambda p, timeout=20: "2026.10.3"
+
+        # Malformed Content-Length, IncompleteRead, size cap, and os.replace errors -> DownloadError
+        real_open = hosting._open_download
+        try:
+            class FakeResp(io.BytesIO):
+                def __init__(self, data, headers=None, fail_read=None):
+                    super().__init__(data)
+                    self.headers = headers or {}
+                    self._fail_read = fail_read
+
+                def read(self, n=-1):
+                    if self._fail_read is not None:
+                        raise self._fail_read
+                    return super().read(n)
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            hosting._open_download = lambda req, **kw: FakeResp(
+                b"x", headers={"Content-Length": "bogus"})
+            fails("download failed", release=release())
+
+            hosting._open_download = lambda req, **kw: FakeResp(
+                b"", fail_read=http.client.IncompleteRead(b"part"))
+            fails("download failed", release=release())
+
+            real_cap = hosting.MAX_DOWNLOAD_BYTES
+            hosting.MAX_DOWNLOAD_BYTES = 10
+            try:
+                hosting._open_download = lambda req, **kw: FakeResp(
+                    b"x" * 20, headers={"Content-Length": "20"})
+                fails("larger than expected", release=release())
+            finally:
+                hosting.MAX_DOWNLOAD_BYTES = real_cap
+        finally:
+            hosting._open_download = real_open
+
+        real_replace = hosting.os.replace
+        def deny_final(src, dst):
+            if dst == path:
+                raise PermissionError("file in use")
+            return real_replace(src, dst)
+        hosting.os.replace = deny_final
+        try:
+            fails("could not save", release=release())
+        finally:
+            hosting.os.replace = real_replace
     finally:
         hosting.version_of = real_version
         web.shutdown()
         web.server_close()
+
+    # own_dir / system_paths / version_of / latest_release sanity
+    assert hosting.own_dir().endswith("cloudflared")
+    assert isinstance(hosting.system_paths(), list)
+    assert hosting.version_of(os.path.join(TMP, "no-such-binary")) is None
+    real_urlopen = hosting.netcerts.urlopen
+    try:
+        hosting.netcerts.urlopen = lambda req, timeout=30: (_ for _ in ()).throw(OSError("offline"))
+        try:
+            hosting.latest_release()
+            raise AssertionError("latest_release did not raise DownloadError")
+        except hosting.DownloadError as e:
+            assert "GitHub" in str(e), e
+    finally:
+        hosting.netcerts.urlopen = real_urlopen
 
     # an archive's member paths are never used: "../escape" goes nowhere
     work = os.path.join(TMP, "x", "y")
@@ -283,6 +378,16 @@ def signature_check():
     real = hosting._authenticode
     cases = [(("", "", "the module could not be loaded"), "could not check"),
              (("Valid", 'CN="Cloudflare, Inc.", O="Cloudflare, Inc."', ""), None),
+             (("Valid", 'SERIALNUMBER=123, O="Cloudflare, Inc.", CN="Cloudflare, Inc.", C=US', ""),
+              None),
+             (("Valid", 'CN="Cloudflare, Inc. Fake", O="Fake"', ""),
+              "not signed by Cloudflare"),
+             (("Valid", 'CN=Evil, CN="Cloudflare, Inc."', ""),
+              "not signed by Cloudflare"),
+             (("Valid", 'CN=Evil, OU="CN=""Cloudflare, Inc."""', ""),
+              "not signed by Cloudflare"),
+             (("Valid", 'CN="Cloudflare, Inc.', ""),
+              "not signed by Cloudflare"),
              (("Valid", "CN=Microsoft Windows, O=Microsoft Corporation", ""),
               "not signed by Cloudflare"),
              (("HashMismatch", 'CN="Cloudflare, Inc."', ""), "not signed by Cloudflare")]
@@ -353,10 +458,48 @@ def local_relay():
     r.stop()
     assert refused(port), "the port stayed open"
     assert not relay_server.rooms, "rooms survived the relay"
+    assert not r._state.rooms, "LocalRelay state kept rooms after stop"
+
+    # Two overlapping LocalRelay instances have isolated RelayState: stopping
+    # the old relay never wipes the new relay's live room.
+    r1 = hosting.LocalRelay()
     r2 = hosting.LocalRelay()
-    assert room_works(f"ws://127.0.0.1:{r2.start()}")
-    r2.stop()
-    print("relay inside StreamSync: on 127.0.0.1 only; rooms work; stop closes it")
+    p1, p2 = r1.start(), r2.start()
+    stop_ev = threading.Event()
+    h1 = h2 = v2 = None
+    try:
+        h1, c1 = session._connect(f"ws://127.0.0.1:{p1}", queue.Queue(),
+                                  {"type": "create", "meta": {}},
+                                  ("created",), stop_ev, time.monotonic() + 5)
+        h2, c2 = session._connect(f"ws://127.0.0.1:{p2}", queue.Queue(),
+                                  {"type": "create", "meta": {}},
+                                  ("created",), stop_ev, time.monotonic() + 5)
+        r1.stop()
+        assert not r1._state.rooms
+        assert c2["code"] in r2._state.rooms, "stopping r1 wiped r2's room"
+        v2, joined = session._connect(f"ws://127.0.0.1:{p2}", queue.Queue(),
+                                      {"type": "join", "code": c2["code"]},
+                                      ("joined",), stop_ev, time.monotonic() + 5)
+        assert joined["type"] == "joined"
+    finally:
+        for lnk in (h1, h2, v2):
+            if lnk is not None:
+                lnk.close()
+        r1.stop()
+        r2.stop()
+    assert not r2._state.rooms
+
+    # Stopping a LocalRelay before start() returns quickly without hanging
+    r3 = hosting.LocalRelay()
+    r3.stop()
+    t0 = time.monotonic()
+    try:
+        r3.start(timeout=5.0)
+        raise AssertionError("pre-stopped LocalRelay started")
+    except RuntimeError:
+        pass
+    assert time.monotonic() - t0 < 1.0
+    print("relay inside StreamSync: on 127.0.0.1 only; isolated RelayState; stop closes it")
 
 
 def tunnels():
@@ -383,6 +526,34 @@ def tunnels():
         assert "did not open within 2 s" in str(e), e
     assert not t.alive(), "a tunnel that timed out was left running"
 
+    # Registration line arriving before the URL waits cleanly without busy-spinning
+    mode("reg_first")
+    t = hosting.QuickTunnel(FAKE_EXE, 1)
+    assert t.start(timeout=10) == "https://fake-able-mind-words.trycloudflare.com"
+    t.stop()
+
+    mode("reg_no_url")
+    t = hosting.QuickTunnel(FAKE_EXE, 1)
+    cpu0 = time.process_time()
+    try:
+        t.start(timeout=0.8)
+        raise AssertionError("tunnel without URL opened")
+    except RuntimeError:
+        pass
+    cpu_used = time.process_time() - cpu0
+    assert cpu_used < 0.25, f"QuickTunnel busy-spun ({cpu_used:.2f}s CPU)"
+    assert not t.alive()
+
+    # Pre-stopped QuickTunnel raises Cancelled without launching a process
+    t = hosting.QuickTunnel(FAKE_EXE, 1)
+    t.stop()
+    try:
+        t.start(timeout=5)
+        raise AssertionError("pre-stopped QuickTunnel started")
+    except hosting.Cancelled:
+        pass
+    assert t.proc is None
+
     mode("die")
     down = threading.Event()
     t = hosting.QuickTunnel(FAKE_EXE, 1)
@@ -390,7 +561,7 @@ def tunnels():
     t.start(timeout=20)
     assert down.wait(10), "on_exit never ran"
     print("tunnel: its address once registered; cloudflared's own error; a time limit; "
-          "on_exit when it ends by itself")
+          "no busy-spin; on_exit when it ends by itself")
 
 
 def hostings():
@@ -424,9 +595,49 @@ def hostings():
         th.join(10)
         assert out and isinstance(out[0], hosting.Cancelled), out
         assert not h.alive() and refused(h.relay.port)
+
+        # stopped between _check() and relay.start(): must raise Cancelled, not RuntimeError
+        h_pre = hosting.Hosting()
+        try:
+            h_pre.start(FAKE_EXE, say=lambda text: h_pre.stop())
+            raise AssertionError("Hosting cancelled before relay.start() succeeded")
+        except hosting.Cancelled:
+            pass
+        assert h_pre.relay.port is None and h_pre.tunnel is None
+
+        # stopped while LocalRelay._serve is starting: reports "stopped" and raises Cancelled
+        h_mid = hosting.Hosting()
+        real_serve = h_mid.relay._serve
+
+        async def stop_during_serve(ready):
+            h_mid.stop()
+            await real_serve(ready)
+
+        h_mid.relay._serve = stop_during_serve
+        try:
+            h_mid.start(FAKE_EXE)
+            raise AssertionError("Hosting cancelled during relay._serve succeeded")
+        except hosting.Cancelled:
+            pass
+        assert h_mid.relay.port is None and h_mid.tunnel is None
+
+        # LocalRelay.start() itself reports "stopped" (not "it timed out") when raced by stop()
+        r_mid = hosting.LocalRelay()
+        orig_serve = r_mid._serve
+
+        async def race_serve(ready):
+            r_mid.stop()
+            await orig_serve(ready)
+
+        r_mid._serve = race_serve
+        try:
+            r_mid.start(timeout=5.0)
+            raise AssertionError("raced LocalRelay started")
+        except RuntimeError as e:
+            assert "stopped" in str(e), e
     finally:
         hosting.wait_for_name = real_wait
-    print("Hosting: relay and tunnel together; stop() cancels one still opening")
+    print("Hosting: relay and tunnel together; stop() cancels before/during relay or tunnel start")
 
 
 # ------------------------------------------------------------- controller

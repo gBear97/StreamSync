@@ -19,6 +19,7 @@ Checks the things that only show up with everything running:
 
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,12 +31,13 @@ import numpy as np
 import imageio_ffmpeg
 
 import audio_capture
+import audio_matcher
+import fingerprint
+import matcher
 import session
 import test_fingerprint
 import test_relay
 
-PORT = 8898
-URL = f"ws://127.0.0.1:{PORT}"
 SR = 16000
 STREAM_DELAY = 3.37
 FILM_START = 20.0
@@ -151,34 +153,315 @@ def wait(cond, timeout, what):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+def check_unit_regressions():
+    """Focused fast regression checks for session.py fixes:
+    trailing silence, verify_media clamping/errors, self-ended link closing,
+    _listen_loop shutdown race, _voice_loop restart, _connect stop/early-leave,
+    and malformed host inbox messages."""
+    # 1. trailing_silence_start / silence_start
+    loud = np.full(int(1.0 * SR), 0.2, np.float32)
+    zero = np.zeros(int(1.0 * SR), np.float32)
+    half_zero = np.zeros(int(0.5 * SR), np.float32)
+    half_loud = np.full(int(0.5 * SR), 0.2, np.float32)
+    # all silent -> 0.0
+    assert session.trailing_silence_start(np.zeros(int(4.0 * SR), np.float32), SR) == 0.0
+    assert session.silence_start(np.zeros(int(4.0 * SR), np.float32), SR) == 0.0
+    # leading 1.5 s silence + 2.5 s sound (resumed!) -> None
+    resumed = np.concatenate([zero, half_zero, loud, loud, half_loud])
+    assert session.trailing_silence_start(resumed, SR) is None
+    # mid-clip 1.5 s silence surrounded by sound -> None
+    mid = np.concatenate([loud, zero, half_zero, loud, half_loud])
+    assert session.trailing_silence_start(mid, SR) is None
+    # 2.0 s sound + 2.0 s trailing silence -> 2.0
+    paused = np.concatenate([loud, loud, zero, zero])
+    assert session.trailing_silence_start(paused, SR) == 2.0
+    # 3.5 s sound + 0.5 s trailing silence (< min_run 1.0) -> None
+    short_tail = np.concatenate([loud, loud, loud, half_loud, half_zero])
+    assert session.trailing_silence_start(short_tail, SR) is None
+    # partial loud remainder at end cancels trailing silence
+    with_tail = np.concatenate([np.zeros(int(4.0 * SR), np.float32),
+                                np.full(100, 0.2, np.float32)])
+    assert session.trailing_silence_start(with_tail, SR) is None
+    print("silence_start: trailing scan preserves resumed audio and ignores mid-clip silence")
+
+    # 2. verify_media short-clip non-negative seek, duration mismatch, inconsistent offset
+    real_probe = audio_matcher.probe
+    real_decode = audio_matcher.decode_audio
+    real_align = fingerprint.fine_align
+    try:
+        seeks = []
+        audio_matcher.probe = lambda path: (30.0, 24.0)   # shorter than VERIFY_WINDOW (45 s)
+        def rec_decode(path, t0, dur):
+            seeks.append(t0)
+            return np.zeros(int(dur * SR), np.float32)
+        audio_matcher.decode_audio = rec_decode
+        fingerprint.fine_align = lambda hw, x, sr: (0.0, 0.05, 0.45)
+        delta, ber = session.verify_media(np.zeros(100, np.uint16), "short.m4a")
+        assert all(t >= 0.0 for t in seeks), seeks
+        assert abs(delta) < 1e-6 and abs(ber - 0.05) < 1e-6
+
+        # Duration mismatch > 600 s
+        try:
+            session.verify_media(np.zeros(100, np.uint16), "short.m4a", duration=3600.0)
+            raise AssertionError("duration mismatch passed")
+        except matcher.MatchError as e:
+            assert "different cuts" in str(e), e
+
+        # Inconsistent offsets > 1.0 s
+        audio_matcher.probe = lambda path: (1000.0, 24.0)
+        offsets = iter([10.0, 15.0, 10.0])
+        audio_matcher.decode_audio = lambda path, t0, dur: np.zeros(100, np.float32)
+        fingerprint.fine_align = lambda hw, x, sr: (next(offsets), 0.05, 0.45)
+        try:
+            session.verify_media(np.zeros(100, np.uint16), "cut.m4a")
+            raise AssertionError("inconsistent offsets passed")
+        except matcher.MatchError as e:
+            assert "inconsistent offsets" in str(e), e
+    finally:
+        audio_matcher.probe = real_probe
+        audio_matcher.decode_audio = real_decode
+        fingerprint.fine_align = real_align
+    print("verify_media: clamps short-clip seeks >= 0 and rejects mismatched/inconsistent cuts")
+
+    # 3. Self-ended ViewerSession and HostSession close self.link
+    class SpyLink:
+        def __init__(self):
+            self.sent = []
+            self.closed = False
+
+        def send(self, obj):
+            self.sent.append(obj)
+
+        def close(self):
+            self.closed = True
+
+    real_verify = session.verify_media
+    try:
+        spy_v = SpyLink()
+        v = session.ViewerSession("ws://unused", "CODE", "film.m4a", Player(), queue.Queue())
+        v.clock = LocalClock()
+        v._join = lambda deadline: (spy_v, {"type": "joined"})
+        # Queue fp_meta + fp_chunk so _run reaches verify_media
+        words = np.array([1, 2, 3, 4], dtype=np.uint16)
+        v.inbox.put({"type": "fp_meta", "chunks": 1, "words": 4, "duration": 100.0})
+        v.inbox.put({"type": "fp_chunk", "i": 0, "data": session._b64(words)})
+        session.verify_media = lambda *a: (_ for _ in ()).throw(
+            matcher.MatchError("wrong copy"))
+        v._run()
+        assert spy_v.closed, "self-ended ViewerSession left link open"
+        assert any(m.get("type") == "verified" and m.get("ok") is False for m in spy_v.sent)
+    finally:
+        session.verify_media = real_verify
+
+    spy_h = SpyLink()
+    h = session.HostSession("ws://unused", "film.m4a", queue.Queue())
+    h.link = spy_h
+    h._shutdown()
+    assert spy_h.closed, "HostSession._shutdown left link open"
+    print("self-ended sessions: _shutdown closes self.link")
+
+    # 4. _listen_loop shutdown race: stopping during capture_span must NOT re-call mark()
+    real_mon = session.audio_capture.AudioMonitor
+    try:
+        entered = threading.Event()
+        stopped_ev = threading.Event()
+        marks, stops = [0], [0]
+
+        class BlockingMonitor:
+            sr = SR
+            def mark(self):
+                marks[0] += 1
+                return 0
+
+            def capture_span(self, *a, **kw):
+                entered.set()
+                stopped_ev.wait(5.0)
+                raise RuntimeError("stopped")
+
+            def last_stamp(self):
+                return None
+
+            def stop(self):
+                stops[0] += 1
+                stopped_ev.set()
+
+        session.audio_capture.AudioMonitor = lambda *a, **kw: BlockingMonitor()
+        host_r = session.HostSession("ws://unused", "film.m4a", queue.Queue())
+        host_r.clock = LocalClock()
+        th = threading.Thread(target=host_r._listen_loop, daemon=True)
+        th.start()
+        assert entered.wait(2.0)
+        host_r.stop()
+        th.join(2.0)
+        assert not th.is_alive()
+        assert marks[0] == 1, f"mark() called again after stop: {marks[0]}"
+        assert stops[0] >= 1
+        assert host_r._register_monitor("loopback", None) is None
+    finally:
+        session.audio_capture.AudioMonitor = real_mon
+    print("_listen_loop shutdown: no monitor re-open after stop()")
+
+    # 5. _voice_loop restart when k is None and mon._total > 0 waits for mark, not 0
+    real_mon = session.audio_capture.AudioMonitor
+    try:
+        sent_voice = []
+        sent_ev = threading.Event()
+
+        class FastDevice:
+            def __enter__(self):
+                self.t0 = time.perf_counter()
+                self.n = 0
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def record(self, numframes):
+                time.sleep(0.005)
+                self.n += numframes
+                return np.zeros(numframes, np.float32)
+
+        pre_mon = real_mon("mic", None, sr=SR, keep=30,
+                           source=lambda: (FastDevice(), None))
+        pre_mon.mark()
+        assert pre_mon.wait_for(0, 2.0)
+        pre_mon.stop()
+        assert pre_mon._total > 0 and not pre_mon.running()
+        waited_for = []
+        orig_wait_for = pre_mon.wait_for
+
+        def spy_wait_for(frame, timeout):
+            waited_for.append(frame)
+            return orig_wait_for(frame, timeout)
+
+        pre_mon.wait_for = spy_wait_for
+        session.audio_capture.AudioMonitor = lambda *a, **kw: pre_mon
+        real_vc = session.VOICE_CHUNK
+        session.VOICE_CHUNK = 0.5
+        try:
+            vh = session.HostSession("ws://unused", "film.m4a", queue.Queue())
+            vh.clock = LocalClock()
+            def fake_send(obj):
+                sent_voice.append(obj)
+                sent_ev.set()
+                vh.stop_flag.set()
+            vh._send = fake_send
+            th = threading.Thread(target=vh._voice_loop, daemon=True)
+            th.start()
+            assert sent_ev.wait(5.0), "restarted _voice_loop failed to emit voice"
+            vh.stop()
+            th.join(2.0)
+            assert waited_for and waited_for[0] > 0, f"wait_for got {waited_for} instead of mark > 0"
+        finally:
+            session.VOICE_CHUNK = real_vc
+    finally:
+        session.audio_capture.AudioMonitor = real_mon
+    print("_voice_loop restart: waits on mark (not 0) when _total > 0")
+
+    # 6. _connect respects stop promptly during reply wait; early Leave suppresses bogus error
+    real_link = session.Link
+    try:
+        class SilentLink:
+            def __init__(self, url, inbox):
+                self.closed = False
+            def send(self, obj):
+                pass
+            def close(self):
+                self.closed = True
+        session.Link = SilentLink
+        stop_ev = threading.Event()
+        threading.Timer(0.1, stop_ev.set).start()
+        t0 = time.monotonic()
+        try:
+            session._connect("ws://unused", queue.Queue(), {"type": "join"},
+                             ("joined",), stop_ev, time.monotonic() + 20)
+            raise AssertionError("_connect succeeded unexpectedly")
+        except RuntimeError:
+            pass
+        dt = time.monotonic() - t0
+        assert dt < 1.5, f"_connect stalled during reply wait: {dt:.2f}s"
+    finally:
+        session.Link = real_link
+
+    q_early = queue.Queue()
+    he = session.HostSession("ws://127.0.0.1:1", "film.m4a", q_early)
+    he.clock = LocalClock()
+    he.clock.sync = lambda *a: he.stop_flag.set() or 0.0
+    he._run()
+    msgs = drain(q_early)
+    assert not any("could not reach" in m or "Host session error" in m for m in msgs), msgs
+    print("_connect & early Leave: prompt cancel and no spurious relay error")
+
+    # 7. HostSession._run ignores malformed viewers message without dying
+    real_fp = fingerprint.fingerprint_file
+    real_probe2 = audio_matcher.probe
+    real_conn = session._connect
+    real_mon2 = session.audio_capture.AudioMonitor
+    try:
+        fingerprint.fingerprint_file = lambda path: np.array([1, 2, 3, 4], np.uint16)
+        audio_matcher.probe = lambda path: (100.0, 24.0)
+        spy_link = SpyLink()
+        session._connect = lambda *a, **kw: (spy_link, {"type": "created", "code": "ABCD-EFGH", "token": "t"})
+        class NoopMon:
+            sr = SR
+            def running(self): return False
+            def stop(self): pass
+        session.audio_capture.AudioMonitor = lambda *a, **kw: NoopMon()
+        hq2 = queue.Queue()
+        hm = session.HostSession("ws://unused", "film.m4a", hq2,
+                                 position_source=lambda: (0.0, False))
+        hm.clock = LocalClock()
+        hm.inbox.put({"type": "viewers", "n": "not-a-number"})
+        hm.inbox.put({"type": "viewers", "n": 3})
+        th = threading.Thread(target=hm._run, daemon=True)
+        th.start()
+        wait(lambda: hm.viewers == 3, 3.0, "valid viewers count after malformed one")
+        hm.stop()
+        th.join(2.0)
+        assert not any("Host session error" in m for m in drain(hq2))
+    finally:
+        fingerprint.fingerprint_file = real_fp
+        audio_matcher.probe = real_probe2
+        session._connect = real_conn
+        session.audio_capture.AudioMonitor = real_mon2
+    print("HostSession._run: ignores malformed viewers message")
+
+
 def main():
-    tmp = tempfile.mkdtemp()
-    film = os.path.join(tmp, "film.m4a")
-    make_film(film)
+    check_unit_regressions()
 
-    voice = Voice()
-    opened = []
+    tmp = tempfile.mkdtemp(prefix="test_session-")
+    port = test_relay.free_port()
+    url = f"ws://127.0.0.1:{port}"
     real_monitor = audio_capture.AudioMonitor
-
-    def monitor(kind, name=None, sr=None, keep=90.0, **kw):
-        delay = 0.0 if kind == "mic" else STREAM_DELAY
-        return real_monitor(
-            kind, name, sr=SR, keep=keep,
-            source=lambda: (Device(voice, delay, opened), None))
-
-    session.audio_capture.AudioMonitor = monitor
-    session.SharedClock = LocalClock
-    # MEASURE_* stay at production values: a shorter probe and look-back
-    # here once hid that no viewer under ~5 s behind, or in its first
-    # ~80 s of a session, ever measured its delay
-    session.VERIFY_WINDOW = 20.0
-
-    relay = subprocess.Popen([sys.executable, "relay_server.py",
-                              "--port", str(PORT), "--host-grace", "20"],
-                             stdout=subprocess.DEVNULL)
+    real_clock = session.SharedClock
+    real_verify_win = session.VERIFY_WINDOW
+    relay = None
     host = viewer = None
     try:
-        test_relay.wait_for_relay(PORT)
+        film = os.path.join(tmp, "film.m4a")
+        make_film(film)
+
+        voice = Voice()
+        opened = []
+
+        def monitor(kind, name=None, sr=None, keep=90.0, **kw):
+            delay = 0.0 if kind == "mic" else STREAM_DELAY
+            return real_monitor(
+                kind, name, sr=SR, keep=keep,
+                source=lambda: (Device(voice, delay, opened), None))
+
+        session.audio_capture.AudioMonitor = monitor
+        session.SharedClock = LocalClock
+        # MEASURE_* stay at production values: a shorter probe and look-back
+        # here once hid that no viewer under ~5 s behind, or in its first
+        # ~80 s of a session, ever measured its delay
+        session.VERIFY_WINDOW = 20.0
+
+        relay = subprocess.Popen([sys.executable, "relay_server.py",
+                                  "--port", str(port), "--host-grace", "20"],
+                                 stdout=subprocess.DEVNULL)
+        test_relay.wait_for_relay(port, proc=relay)
         # the host plays its film from FILM_START, in its own player
         t_start = time.perf_counter()
 
@@ -187,14 +470,14 @@ def main():
             return FILM_START + (now - t_start), True, now
 
         hq, vq = queue.Queue(), queue.Queue()
-        host = session.HostSession(URL, film, hq, position_source=host_position,
+        host = session.HostSession(url, film, hq, position_source=host_position,
                                    mic_name="fake", default_delay=8.0)
         host.start()
         wait(lambda: host.code is not None, 60, "the room")
         print(f"host: room {host.code}")
 
         player = Player()
-        viewer = session.ViewerSession(URL, host.code, film, player, vq)
+        viewer = session.ViewerSession(url, host.code, film, player, vq)
         viewer.start()
         wait(lambda: viewer.verified, 60, "verification")
         print(f"viewer: verified, file offset {viewer.delta:+.3f}s")
@@ -258,7 +541,12 @@ def main():
         for s in (host, viewer):
             if s is not None:
                 s.stop()
-        relay.terminate()
+        if relay is not None:
+            test_relay.stop_proc(relay)
+        session.audio_capture.AudioMonitor = real_monitor
+        session.SharedClock = real_clock
+        session.VERIFY_WINDOW = real_verify_win
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 _seen = {}

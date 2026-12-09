@@ -65,6 +65,10 @@ VERIFY_WINDOW = 45.0        # seconds fingerprinted per verification sample
 DRIFT_TOLERANCE = 0.35
 RECONNECT_FOR = 60.0        # keep retrying a dropped relay this long
 FP_CHUNK_WORDS = 16384      # film fingerprint chunk size (32 KB each)
+MAX_MSG = 512 * 1024        # largest single frame (matches relay_server.MAX_MSG)
+MAX_FP_CHUNKS = 256         # matches relay_server.MAX_FP_CHUNKS
+MAX_DEFAULT_DELAY = 300.0   # generous cap on host stream-delay hints (s)
+MAX_VOICE_BLOCKS = 1000     # 240 s at 4 s/block is ~60 blocks
 
 
 def _b64(words):
@@ -97,7 +101,7 @@ def verify_media(host_words, path, duration=None):
 
     deltas, bers = [], []
     for frac in (0.15, 0.50, 0.85):
-        t = min(max(0.0, frac * local_dur), local_dur - VERIFY_WINDOW - 1)
+        t = max(0.0, min(frac * local_dur, local_dur - VERIFY_WINDOW - 1))
         x = audio_matcher.decode_audio(path, t, VERIFY_WINDOW)
         host_t, ber, _median = fingerprint.fine_align(host_words, x,
                                                       audio_matcher.SR)
@@ -125,12 +129,23 @@ class StateTimeline:
         self.lock = threading.Lock()
 
     def add(self, msg):
+        pos = float(msg["pos"])
+        utc = float(msg["utc"])
+        if not (math.isfinite(pos) and math.isfinite(utc)):
+            raise ValueError("non-finite state position or timestamp")
+        raw_delay = msg.get("default_delay")
+        if raw_delay is not None:
+            delay = float(raw_delay)
+            if not math.isfinite(delay):
+                raise ValueError("non-finite default_delay")
+            delay = max(0.0, min(delay, MAX_DEFAULT_DELAY))
+        else:
+            delay = None
+        playing = bool(msg["playing"])
         with self.lock:
-            self.default_delay = float(msg.get("default_delay",
-                                               self.default_delay))
-            self.states.append({"pos": float(msg["pos"]),
-                                "utc": float(msg["utc"]),
-                                "playing": bool(msg["playing"])})
+            if delay is not None:
+                self.default_delay = delay
+            self.states.append({"pos": pos, "utc": utc, "playing": playing})
             self.states.sort(key=lambda s: s["utc"])
             del self.states[:-TIMELINE_STATES]
 
@@ -183,11 +198,16 @@ class VoiceBuffer:
         self.lock = threading.Lock()
 
     def add(self, t0, words):
+        t0 = float(t0)
+        if not math.isfinite(t0):
+            raise ValueError("non-finite voice timestamp")
         with self.lock:
-            self.blocks.append((float(t0), words))
+            self.blocks.append((t0, words))
             self.blocks.sort(key=lambda b: b[0])
             cutoff = self.blocks[-1][0] - 240.0
             self.blocks = [b for b in self.blocks if b[0] >= cutoff]
+            if len(self.blocks) > MAX_VOICE_BLOCKS:
+                del self.blocks[:-MAX_VOICE_BLOCKS]
 
     def first_utc(self):
         """UTC the oldest block held starts at, or None while empty."""
@@ -200,6 +220,8 @@ class VoiceBuffer:
         The base snaps to the FP_HOP grid the host cuts its words on, so a
         block lands on exact word slots rather than rounded ones.
         """
+        if not (math.isfinite(t_from) and math.isfinite(t_to)):
+            return np.zeros(0, dtype=np.uint16), 0.0, 0.0
         base = math.floor(t_from / FP_HOP) * FP_HOP
         n = max(0, int(round((t_to - base) / FP_HOP)))
         words = np.zeros(n, dtype=np.uint16)
@@ -312,23 +334,34 @@ class ListenTracker:
         return self.anchor
 
 
-def silence_start(samples, sr, min_run=1.0):
-    """Offset (s) where a run of digital silence of at least `min_run`
-    begins, or None - how a paused player shows up on a BlackHole-style
-    loopback that keeps delivering zeros."""
+def trailing_silence_start(samples, sr, min_run=1.0):
+    """Offset (s) where a trailing run of digital silence of at least
+    `min_run` begins, or None - how a paused player shows up on a
+    BlackHole-style loopback that keeps delivering zeros."""
     blk = int(0.25 * sr)
     if blk <= 0 or len(samples) < blk:
         return None
     n = len(samples) // blk
     peaks = np.abs(samples[:n * blk].reshape(n, blk)).max(axis=1)
     quiet = peaks < audio_capture.SILENCE
+    tail = samples[n * blk:]
+    if tail.size and float(np.abs(tail).max()) >= audio_capture.SILENCE:
+        return None
     need = max(1, int(round(min_run / 0.25)))
     run = 0
-    for i, q in enumerate(quiet):
-        run = run + 1 if q else 0
-        if run >= need:
-            return (i - need + 1) * 0.25
-    return None
+    for i in range(n - 1, -1, -1):
+        if quiet[i]:
+            run += 1
+        else:
+            break
+    if run < need:
+        return None
+    return (n - run) * 0.25
+
+
+def silence_start(samples, sr, min_run=1.0):
+    """Alias for trailing_silence_start."""
+    return trailing_silence_start(samples, sr, min_run=min_run)
 
 
 # --------------------------------------------------------------------------
@@ -385,9 +418,9 @@ def _open(url):
     # websockets 17.1 deprecates a bare connect() and older versions lack
     # its legacy=True alternative.
     if urlsplit(url).scheme != "wss":
-        return connect(url, max_size=None, open_timeout=10).__enter__()
+        return connect(url, max_size=MAX_MSG, open_timeout=10).__enter__()
     return netcerts.verified(
-        lambda ctx: connect(url, max_size=None, open_timeout=10,
+        lambda ctx: connect(url, max_size=MAX_MSG, open_timeout=10,
                             ssl=ctx).__enter__())
 
 
@@ -434,32 +467,40 @@ def _connect(url, inbox, hello, ok_types, stop, deadline):
     if its tunnel was full, just that the party is full."""
     delay, last = 1.0, None
     while not stop.is_set():
-        link, last = None, None
+        link, last, sent = None, None, False
         try:
             link = Link(url, inbox)
-            link.send(hello)
-            wait_until = time.monotonic() + 10
-            while time.monotonic() < wait_until:
-                try:
-                    msg = inbox.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                t = msg.get("type")
-                if t in ok_types:
-                    return link, msg
-                if t == "error":
-                    link.close()
-                    raise RuntimeError(msg.get("reason") or "refused")
-                if t == "_closed" and msg.get("link") == id(link):
-                    break
-                # anything else predates this connection; drop it
+            if not stop.is_set():
+                link.send(hello)
+                sent = True
+                wait_until = time.monotonic() + 10
+                while time.monotonic() < wait_until and not stop.is_set():
+                    try:
+                        left = wait_until - time.monotonic()
+                        msg = inbox.get(timeout=min(0.2, max(0.01, left)))
+                    except queue.Empty:
+                        continue
+                    t = msg.get("type")
+                    if t in ok_types:
+                        return link, msg
+                    if t == "error":
+                        link.close()
+                        raise RuntimeError(msg.get("reason") or "refused")
+                    if t == "_closed" and msg.get("link") == id(link):
+                        break
+                    # anything else predates this connection; drop it
         except RuntimeError:
             raise
         except Exception as e:
             last = e
         if link is not None:
+            if sent and stop.is_set() and hello.get("type") in ("create", "resume"):
+                try:
+                    link.send({"type": "end"})
+                except Exception:
+                    pass
             link.close()
-        if time.monotonic() + delay > deadline:
+        if stop.is_set() or time.monotonic() + delay > deadline:
             break
         stop.wait(delay)
         delay = min(delay * 2, 8.0)
@@ -505,6 +546,7 @@ class HostSession:
         self.link = None
         self.inbox = queue.Queue()
         self.tracker = ListenTracker()
+        self._mon_lock = threading.Lock()
         self._monitors = []
         self.last_said = ""       # see _say
 
@@ -515,12 +557,13 @@ class HostSession:
         """User ended it: tell viewers now rather than after the relay's
         reconnect grace period."""
         self.stop_flag.set()
-        if self.link:
+        link = self.link
+        if link is not None:
             try:
-                self.link.send({"type": "end"})
+                link.send({"type": "end"})
             except Exception:
                 pass
-            self.link.close()
+            link.close()
         self._shutdown()
 
     def _left_while_connecting(self):
@@ -533,13 +576,28 @@ class HostSession:
         if not self.stop_flag.is_set():
             return False
         self._send({"type": "end"})
-        self.link.close()
+        link = self.link
+        if link is not None:
+            link.close()
         return True
 
+    def _register_monitor(self, *args, **kwargs):
+        with self._mon_lock:
+            if self.stop_flag.is_set():
+                return None
+            mon = audio_capture.AudioMonitor(*args, **kwargs)
+            self._monitors.append(mon)
+            return mon
+
     def _shutdown(self):
-        self.stop_flag.set()
+        with self._mon_lock:
+            self.stop_flag.set()
+            monitors = list(self._monitors)
         self.clock.stop()
-        for m in self._monitors:
+        link = self.link
+        if link is not None:
+            link.close()
+        for m in monitors:
             m.stop()
 
     def _say(self, text):
@@ -563,16 +621,25 @@ class HostSession:
             self._say("Syncing clock...")
             self.clock.sync()
             self.clock.resync_every()
+            if self.stop_flag.is_set():
+                return
             self._say("Fingerprinting your file (one-way hashes only)...")
             words = fingerprint.fingerprint_file(self.video_path)
             duration, _ = audio_matcher.probe(self.video_path)
+            if self.stop_flag.is_set():
+                return
 
             self._say("Connecting to relay...")
-            self.link, msg = _connect(
-                self.relay_url, self.inbox,
-                {"type": "create", "password": self.password,
-                 "meta": {"title": self.title, "duration": duration}},
-                ("created",), self.stop_flag, time.monotonic() + 20)
+            try:
+                self.link, msg = _connect(
+                    self.relay_url, self.inbox,
+                    {"type": "create", "password": self.password,
+                     "meta": {"title": self.title, "duration": duration}},
+                    ("created",), self.stop_flag, time.monotonic() + 20)
+            except RuntimeError:
+                if self.stop_flag.is_set():
+                    return
+                raise
             self.code, self.token = msg["code"], msg.get("token")
             if self._left_while_connecting():
                 return
@@ -600,13 +667,20 @@ class HostSession:
                     continue
                 t = msg.get("type")
                 if t == "viewers":
-                    self.viewers = int(msg.get("n", 0))
+                    try:
+                        self.viewers = int(msg.get("n", 0))
+                    except (KeyError, TypeError, ValueError):
+                        continue
                     self._say(f"Session {self.code} - "
                               f"{self.viewers} viewer(s) connected.")
                 elif t == "verified":
-                    ok = msg.get("ok")
+                    try:
+                        ok = bool(msg.get("ok"))
+                        viewers = msg.get("viewers", "?")
+                    except (KeyError, TypeError, ValueError):
+                        continue
                     self._say(f"A viewer {'verified their copy' if ok else 'FAILED verification'}"
-                              f" ({msg.get('viewers', '?')} connected).")
+                              f" ({viewers} connected).")
                 elif t == "_closed":
                     if self.stop_flag.is_set():
                         break
@@ -621,6 +695,8 @@ class HostSession:
                             ("resumed",), self.stop_flag,
                             time.monotonic() + RECONNECT_FOR)
                     except RuntimeError as e:
+                        if self.stop_flag.is_set():
+                            break
                         self._say(f"Relay connection lost ({e}). "
                                   "Session ended.")
                         break
@@ -628,8 +704,9 @@ class HostSession:
                         break
                     self._say(f"Session {self.code} - reconnected.")
         except Exception as e:
-            self._say(f"Host session error: {e}")
-            traceback.print_exc()
+            if not self.stop_flag.is_set():
+                self._say(f"Host session error: {e}")
+                traceback.print_exc()
         finally:
             # nothing keeps recording once the session is over - the old
             # threads ran (mic open) until the app quit
@@ -671,82 +748,110 @@ class HostSession:
     def _voice_loop(self):
         """Voice words cut on the UTC grid (word k covers utc k*FP_HOP), so
         a viewer can lay every block onto one exact timeline."""
-        mon = audio_capture.AudioMonitor("mic", self.mic_name, keep=30)
-        self._monitors.append(mon)
+        mon = self._register_monitor("mic", self.mic_name, keep=30)
+        if mon is None:
+            return
         n = int(round(VOICE_CHUNK / FP_HOP))
         span = n * FP_HOP + fingerprint.FP_WIN
         k = None
-        while not self.stop_flag.is_set():
-            try:
-                if k is None or not mon.running():
-                    mon.mark()                       # (re)open the device
-                    if not mon.wait_for(0 if k is None else mon.mark(), 5.0):
-                        raise RuntimeError("microphone delivered nothing")
-                    now = self.clock.perf_to_utc(time.perf_counter())
-                    k = math.ceil(now / FP_HOP) + 1
-                start = mon.frame_at(self.clock.utc_to_perf(k * FP_HOP))
-                samples, sr, _, _ = mon.capture_span(
-                    span, start=start, allow_silence=True, timeout=span + 5)
-                words = fingerprint.fingerprint_samples(samples, sr)[:n]
-                self._send({"type": "voice", "t0": k * FP_HOP,
-                            "data": _b64(words)})
-                k += n
-            except matcher.MatchError:
-                k = None
-            except Exception:
-                k = None
-                self.stop_flag.wait(2.0)
+        try:
+            while not self.stop_flag.is_set():
+                try:
+                    if k is None or not mon.running():
+                        if self.stop_flag.is_set():
+                            break
+                        was_running = mon.running()
+                        mark = mon.mark()            # (re)open the device
+                        if not was_running or mon.last_stamp() is None:
+                            if not mon.wait_for(mark, 5.0):
+                                raise RuntimeError("microphone delivered nothing")
+                        if self.stop_flag.is_set():
+                            break
+                        now = self.clock.perf_to_utc(time.perf_counter())
+                        k = math.ceil(now / FP_HOP) + 1
+                    if self.stop_flag.is_set():
+                        break
+                    start = mon.frame_at(self.clock.utc_to_perf(k * FP_HOP))
+                    samples, sr, _, _ = mon.capture_span(
+                        span, start=start, allow_silence=True, timeout=span + 5)
+                    if self.stop_flag.is_set():
+                        break
+                    words = fingerprint.fingerprint_samples(samples, sr)[:n]
+                    self._send({"type": "voice", "t0": k * FP_HOP,
+                                "data": _b64(words)})
+                    k += n
+                except matcher.MatchError:
+                    k = None
+                except Exception:
+                    k = None
+                    self.stop_flag.wait(2.0)
+        finally:
+            mon.stop()
 
     def _listen_loop(self):
         """Track the film's position by listening to the host machine:
         back-to-back recordings, so a pause is seen within one of them."""
-        mon = audio_capture.AudioMonitor("loopback", self.speaker_name, keep=60)
-        self._monitors.append(mon)
-        start = mon.mark()
-        need = int(round(LISTEN_SECONDS * mon.sr))
-        tries = 0
-        silent_from = None        # utc where trailing silence began, if any
-        while not self.stop_flag.is_set():
-            try:
-                samples, sr, t0, _ = mon.capture_span(
-                    LISTEN_SECONDS, start=start, allow_silence=True)
-                start += need
-                utc_start = self.clock.perf_to_utc(t0)
-            except RuntimeError:
-                # A stalled loopback (WASAPI sends nothing while nothing
-                # plays) or a dead device. The pause happened when the
-                # audio stopped, not when this wait gave up on it.
-                last = mon.last_stamp()
-                stopped = None if last is None else self.clock.perf_to_utc(last)
-                if silent_from is None:
-                    silent_from = stopped
-                start = mon.mark()
-                self.tracker.miss(stopped or self.clock.utc(), stopped_utc=silent_from)
-                continue
-            quiet = silence_start(samples, sr)
-            if quiet is None:
-                silent_from = None
-            elif silent_from is None:
-                silent_from = utc_start + quiet
-            if quiet == 0.0:
-                self.tracker.miss(utc_start, stopped_utc=silent_from)
-                continue
-            tries += 1
-            guess = self.tracker.predicted(utc_start)
-            wide = guess is None or (self.tracker.misses >= 3 and tries % 3 == 0)
-            lo = None if wide else guess - LISTEN_NEAR
-            hi = None if wide else guess + LISTEN_NEAR
-            try:
-                feats = audio_matcher.prep_capture(samples, sr)
-                t, score, z = audio_matcher.find_match_audio(
-                    self.video_path, feats, lo, hi)
-            except matcher.MatchError:
-                t, score, z = None, 0.0, 0.0
-            if t is not None and z >= audio_matcher.Z_OK and \
-                    score >= audio_matcher.SCORE_OK:
-                self.tracker.hit(t, utc_start)
-            else:
-                self.tracker.miss(utc_start, stopped_utc=silent_from)
+        mon = self._register_monitor("loopback", self.speaker_name, keep=60)
+        if mon is None:
+            return
+        try:
+            if self.stop_flag.is_set():
+                return
+            start = mon.mark()
+            need = int(round(LISTEN_SECONDS * mon.sr))
+            tries = 0
+            silent_from = None        # utc where trailing silence began, if any
+            while not self.stop_flag.is_set():
+                try:
+                    samples, sr, t0, _ = mon.capture_span(
+                        LISTEN_SECONDS, start=start, allow_silence=True)
+                    start += need
+                    utc_start = self.clock.perf_to_utc(t0)
+                except RuntimeError:
+                    if self.stop_flag.is_set():
+                        break
+                    # A stalled loopback (WASAPI sends nothing while nothing
+                    # plays) or a dead device. The pause happened when the
+                    # audio stopped, not when this wait gave up on it.
+                    last = mon.last_stamp()
+                    stopped = None if last is None else self.clock.perf_to_utc(last)
+                    if silent_from is None:
+                        silent_from = stopped
+                    if self.stop_flag.is_set():
+                        break
+                    start = mon.mark()
+                    self.tracker.miss(stopped or self.clock.utc(), stopped_utc=silent_from)
+                    continue
+                quiet = trailing_silence_start(samples, sr)
+                all_silent = (samples.size == 0
+                              or float(np.abs(samples).max()) < audio_capture.SILENCE)
+                if quiet is None:
+                    silent_from = None
+                elif quiet > 0.0 or silent_from is None:
+                    silent_from = utc_start + quiet
+                if all_silent:
+                    if silent_from is None:
+                        silent_from = utc_start
+                    self.tracker.miss(utc_start, stopped_utc=silent_from)
+                    continue
+                tries += 1
+                guess = self.tracker.predicted(utc_start)
+                wide = guess is None or (self.tracker.misses >= 3 and tries % 3 == 0)
+                lo = None if wide else guess - LISTEN_NEAR
+                hi = None if wide else guess + LISTEN_NEAR
+                try:
+                    feats = audio_matcher.prep_capture(samples, sr)
+                    t, score, z = audio_matcher.find_match_audio(
+                        self.video_path, feats, lo, hi)
+                except matcher.MatchError:
+                    t, score, z = None, 0.0, 0.0
+                if t is not None and z >= audio_matcher.Z_OK and \
+                        score >= audio_matcher.SCORE_OK:
+                    self.tracker.hit(t, utc_start)
+                else:
+                    self.tracker.miss(utc_start, stopped_utc=silent_from)
+        finally:
+            mon.stop()
 
 
 # --------------------------------------------------------------------------
@@ -776,9 +881,11 @@ class ViewerSession:
         self.stop_flag = threading.Event()
         self.link = None
         self.inbox = queue.Queue()
+        self._fp_lock = threading.Lock()
         self._fp_chunks = {}
         self._fp_meta = None
         self._refused = None      # the relay's reason for turning us away
+        self._mon_lock = threading.Lock()
         self._monitor = None
         self._wake = threading.Event()   # a host state came, or the session ended
         self.last_said = ""       # see _say
@@ -789,8 +896,9 @@ class ViewerSession:
     def stop(self):
         self.stop_flag.set()
         self._wake.set()
-        if self.link:
-            self.link.close()
+        link = self.link
+        if link is not None:
+            link.close()
         self._shutdown()
 
     def _left_while_connecting(self):
@@ -800,15 +908,24 @@ class ViewerSession:
         it finds this link itself."""
         if not self.stop_flag.is_set():
             return False
-        self.link.close()
+        link = self.link
+        if link is not None:
+            link.close()
         return True
 
     def _shutdown(self):
-        self.stop_flag.set()
+        with self._mon_lock:
+            self.stop_flag.set()
+            mon = self._monitor
         self._wake.set()
         self.clock.stop()
-        if self._monitor is not None:
-            self._monitor.stop()
+        link = self.link
+        if link is not None:
+            link.close()
+        with self._fp_lock:
+            self._fp_chunks.clear()
+        if mon is not None:
+            mon.stop()
 
     def _say(self, text):
         if not self.stop_flag.is_set():
@@ -830,11 +947,14 @@ class ViewerSession:
             self._say("Syncing clock...")
             self.clock.sync()
             self.clock.resync_every()
+            if self.stop_flag.is_set():
+                return
             self._say("Connecting to relay...")
             try:
                 self.link, _ = self._join(time.monotonic() + 20)
             except RuntimeError as e:
-                self._say(f"Could not join: {e}")
+                if not self.stop_flag.is_set():
+                    self._say(f"Could not join: {e}")
                 return
             if self._left_while_connecting():
                 return
@@ -842,23 +962,29 @@ class ViewerSession:
 
             # wait until the film fingerprint has fully arrived
             self._say("Waiting for session data...")
-            deadline = time.time() + 60
-            while time.time() < deadline and not self.stop_flag.is_set():
-                if (self._fp_meta is not None
-                        and len(self._fp_chunks) == self._fp_meta["chunks"]):
-                    break
-                time.sleep(0.3)
-            else:
+            deadline = time.monotonic() + 60
+            host_words, host_duration = None, None
+            while time.monotonic() < deadline and not self.stop_flag.is_set():
+                with self._fp_lock:
+                    meta = self._fp_meta
+                    if meta is not None:
+                        n_chunks = meta["chunks"]
+                        if all(i in self._fp_chunks for i in range(n_chunks)):
+                            chunks = [self._fp_chunks[i] for i in range(n_chunks)]
+                            host_duration = meta.get("duration")
+                            self._fp_chunks.clear()
+                            host_words = np.concatenate(chunks)
+                            break
+                self.stop_flag.wait(0.3)
+            if host_words is None:
                 if self.stop_flag.is_set():
                     return    # the reason (refused, ended, ...) was already said
                 raise RuntimeError("Session data never arrived - is the "
                                    "host still fingerprinting?")
 
-            host_words = np.concatenate(
-                [self._fp_chunks[i] for i in range(self._fp_meta["chunks"])])
             self._say("Verifying your copy against the host's hashes...")
             self.delta, ber = verify_media(host_words, self.video_path,
-                                           self._fp_meta.get("duration"))
+                                           host_duration)
             self.verified = True
             self._send({"type": "verified", "ok": True, "offset": self.delta})
             self._say(f"Verified (bit error {ber:.2f}, file offset "
@@ -870,8 +996,9 @@ class ViewerSession:
             self._send({"type": "verified", "ok": False})
             self._say(str(e))
         except Exception as e:
-            self._say(f"Viewer session error: {e}")
-            traceback.print_exc()
+            if not self.stop_flag.is_set():
+                self._say(f"Viewer session error: {e}")
+                traceback.print_exc()
         finally:
             self._shutdown()
 
@@ -895,9 +1022,32 @@ class ViewerSession:
                 elif t == "voice":
                     self.voice.add(msg["t0"], _unb64(msg["data"]))
                 elif t == "fp_meta":
-                    self._fp_meta = msg
+                    chunks = msg["chunks"]
+                    if (isinstance(chunks, bool) or not isinstance(chunks, int)
+                            or not (1 <= chunks <= MAX_FP_CHUNKS)):
+                        raise ValueError("invalid fp_meta chunks")
+                    dur = msg.get("duration")
+                    if dur is not None:
+                        dur = float(dur)
+                        if not math.isfinite(dur) or dur <= 0:
+                            raise ValueError("invalid fp_meta duration")
+                    with self._fp_lock:
+                        if not self.verified:
+                            self._fp_meta = dict(msg, chunks=chunks, duration=dur)
+                            self._fp_chunks = {
+                                k: v for k, v in self._fp_chunks.items()
+                                if 0 <= k < chunks
+                            }
                 elif t == "fp_chunk":
-                    self._fp_chunks[int(msg["i"])] = _unb64(msg["data"])
+                    idx = msg["i"]
+                    if (isinstance(idx, bool) or not isinstance(idx, int)
+                            or not (0 <= idx < MAX_FP_CHUNKS)):
+                        raise ValueError("invalid fp_chunk index")
+                    data = _unb64(msg["data"])
+                    with self._fp_lock:
+                        if not self.verified:
+                            if self._fp_meta is None or idx < self._fp_meta["chunks"]:
+                                self._fp_chunks[idx] = data
                 elif t == "host_away":
                     self._say("The host's connection dropped - waiting for "
                               "them to come back...")
@@ -906,6 +1056,7 @@ class ViewerSession:
                 elif t == "ended":
                     self._say("The host ended the session.")
                     self.stop_flag.set()
+                    self._wake.set()
                 elif t == "_closed":
                     if self.stop_flag.is_set():
                         break
@@ -918,8 +1069,10 @@ class ViewerSession:
                             break
                         self._say("Reconnected. Following the session.")
                     except RuntimeError as e:
-                        self._say(f"Relay connection lost ({e}).")
-                        self.stop_flag.set()
+                        if not self.stop_flag.is_set():
+                            self._say(f"Relay connection lost ({e}).")
+                            self.stop_flag.set()
+                            self._wake.set()
             except (KeyError, TypeError, ValueError):
                 pass    # a malformed message is not worth the session
 
@@ -991,43 +1144,54 @@ class ViewerSession:
         return min(FOLLOW_INTERVAL, max(0.01, nxt - t_view))
 
     def _measure_loop(self):
-        self._monitor = mon = audio_capture.AudioMonitor(
-            "loopback", self.speaker_name, keep=30)
+        with self._mon_lock:
+            if self.stop_flag.is_set():
+                return
+            self._monitor = mon = audio_capture.AudioMonitor(
+                "loopback", self.speaker_name, keep=30)
         last = None         # the last delay measured, used or not
         follow = None       # where the next probe starts, if not from now
-        while not self.stop_flag.is_set():
-            start, follow = follow, None
-            try:
-                samples, sr, t0, frame = mon.capture_span(
-                    MEASURE_SECONDS,
-                    start=mon.mark() if start is None else start)
-                probe_t0 = self.clock.perf_to_utc(t0)
-                # the host is still recording the voice this probe ends on
-                if self.stop_flag.wait(VOICE_SETTLE):
-                    break
-                d = measure_delay(self.voice, samples, sr, probe_t0)
-                if d is not None:
-                    agrees = any(v is not None and abs(d - v) <= MEASURE_AGREE
-                                 for v in (last, self.delay))
-                    last = d
-                    if not agrees and (self.voice.first_utc()
-                                       > probe_t0 - MEASURE_LOOKBACK):
-                        # measured against only the voice held since this
-                        # viewer joined: a stream further behind than that
-                        # can only align by chance. Wait for a second
-                        # measurement to agree - from the audio straight
-                        # after this probe, most of it recorded already.
-                        d = None
-                        follow = frame + len(samples)
-                if d is not None:
-                    first = self.delay is None
-                    self.delay = d if first else 0.7 * self.delay + 0.3 * d
-                    self._say(f"Your stream delay: {self.delay:.2f}s "
-                              f"({'measured' if first else 'updated'}).")
-            except (RuntimeError, matcher.MatchError):
-                pass        # silence on loopback - stream muted, keep default
-            except Exception:
-                pass
-            if follow is None:
-                self.stop_flag.wait(max(0.0, MEASURE_INTERVAL
-                                        - MEASURE_SECONDS - VOICE_SETTLE))
+        try:
+            while not self.stop_flag.is_set():
+                start, follow = follow, None
+                try:
+                    if start is None:
+                        if self.stop_flag.is_set():
+                            break
+                        start = mon.mark()
+                    if self.stop_flag.is_set():
+                        break
+                    samples, sr, t0, frame = mon.capture_span(
+                        MEASURE_SECONDS, start=start)
+                    probe_t0 = self.clock.perf_to_utc(t0)
+                    # the host is still recording the voice this probe ends on
+                    if self.stop_flag.wait(VOICE_SETTLE):
+                        break
+                    d = measure_delay(self.voice, samples, sr, probe_t0)
+                    if d is not None:
+                        agrees = any(v is not None and abs(d - v) <= MEASURE_AGREE
+                                     for v in (last, self.delay))
+                        last = d
+                        if not agrees and (self.voice.first_utc()
+                                           > probe_t0 - MEASURE_LOOKBACK):
+                            # measured against only the voice held since this
+                            # viewer joined: a stream further behind than that
+                            # can only align by chance. Wait for a second
+                            # measurement to agree - from the audio straight
+                            # after this probe, most of it recorded already.
+                            d = None
+                            follow = frame + len(samples)
+                    if d is not None:
+                        first = self.delay is None
+                        self.delay = d if first else 0.7 * self.delay + 0.3 * d
+                        self._say(f"Your stream delay: {self.delay:.2f}s "
+                                  f"({'measured' if first else 'updated'}).")
+                except (RuntimeError, matcher.MatchError):
+                    pass        # silence on loopback - stream muted, keep default
+                except Exception:
+                    pass
+                if follow is None:
+                    self.stop_flag.wait(max(0.0, MEASURE_INTERVAL
+                                            - MEASURE_SECONDS - VOICE_SETTLE))
+        finally:
+            mon.stop()

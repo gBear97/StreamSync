@@ -27,6 +27,8 @@ import queue
 import threading
 import time
 
+import numpy as np
+
 import players
 import session
 import test_players
@@ -399,8 +401,81 @@ def failures_are_said_once():
             end(v)
 
 
+def untrusted_messages_rejected():
+    """NaN/Inf state or voice messages and invalid fp_meta/fp_chunk messages
+    must be rejected without poisoning StateTimeline, VoiceBuffer, or
+    ViewerSession._recv_loop."""
+    tl = session.StateTimeline()
+    tl.add({"pos": 50.0, "utc": 100.0, "playing": True, "default_delay": 12.0})
+    for bad in (
+            {"pos": float("nan"), "utc": 105.0, "playing": True},
+            {"pos": float("inf"), "utc": 105.0, "playing": True},
+            {"pos": 55.0, "utc": float("nan"), "playing": True},
+            {"pos": 55.0, "utc": float("-inf"), "playing": True},
+            {"pos": 55.0, "utc": 105.0, "playing": True, "default_delay": float("nan")},
+            {"pos": 55.0, "utc": 105.0, "playing": True, "default_delay": float("inf")}):
+        try:
+            tl.add(bad)
+            raise AssertionError(f"StateTimeline accepted {bad!r}")
+        except ValueError:
+            pass
+    assert len(tl.states) == 1 and tl.default_delay == 12.0
+    assert tl.at(105.0) == (55.0, True)
+
+    # Out-of-range finite default_delay is clamped
+    tl.add({"pos": 60.0, "utc": 110.0, "playing": True, "default_delay": -5.0})
+    assert tl.default_delay == 0.0
+    tl.add({"pos": 65.0, "utc": 115.0, "playing": True, "default_delay": 9999.0})
+    assert tl.default_delay == session.MAX_DEFAULT_DELAY
+
+    vb = session.VoiceBuffer()
+    good_words = np.array([1, 2, 3, 4], dtype=np.uint16)
+    vb.add(1000.0, good_words)
+    for bad_t0 in (float("nan"), float("inf"), float("-inf")):
+        try:
+            vb.add(bad_t0, good_words)
+            raise AssertionError(f"VoiceBuffer accepted t0={bad_t0!r}")
+        except ValueError:
+            pass
+    assert len(vb.blocks) == 1 and vb.first_utc() == 1000.0
+
+    # ViewerSession._recv_loop drops bad fp_meta, bad fp_chunk, bad state/voice
+    # and keeps valid data intact
+    now = time.perf_counter()
+    v = viewer(0.2, {"pos": 10.0, "utc": now - 5.0, "playing": True})
+    try:
+        valid_b64 = session._b64(good_words)
+        for bad_msg in (
+                {"type": "state", "pos": float("nan"), "utc": now, "playing": True},
+                {"type": "voice", "t0": float("inf"), "data": valid_b64},
+                {"type": "fp_meta", "chunks": 0, "duration": 100.0},
+                {"type": "fp_meta", "chunks": -1, "duration": 100.0},
+                {"type": "fp_meta", "chunks": session.MAX_FP_CHUNKS + 1, "duration": 100.0},
+                {"type": "fp_meta", "chunks": True, "duration": 100.0},
+                {"type": "fp_meta", "chunks": 1, "duration": float("nan")},
+                {"type": "fp_chunk", "i": -1, "data": valid_b64},
+                {"type": "fp_chunk", "i": session.MAX_FP_CHUNKS, "data": valid_b64},
+                {"type": "fp_chunk", "i": True, "data": valid_b64},
+                {"type": "fp_chunk", "i": 0, "data": "!!!not-base64!!!"}):
+            v.inbox.put(bad_msg)
+        # Valid fp_meta (2 chunks) + chunks 0, 1 + out-of-range chunk 2
+        v.inbox.put({"type": "fp_meta", "chunks": 2, "duration": 120.0})
+        v.inbox.put({"type": "fp_chunk", "i": 0, "data": valid_b64})
+        v.inbox.put({"type": "fp_chunk", "i": 2, "data": valid_b64})
+        v.inbox.put({"type": "fp_chunk", "i": 1, "data": valid_b64})
+        v.inbox.put({"type": "state", "pos": 250.0, "utc": now, "playing": False})
+
+        wait(lambda: sorted(v._fp_chunks) == [0, 1], 2.0, "valid fp_chunks only")
+        assert v._fp_meta["chunks"] == 2 and 2 not in v._fp_chunks
+        wait(lambda: v.player.called("pause_at"), 2.0, "valid state after bad frames")
+    finally:
+        end(v)
+    print("untrusted messages: NaN/Inf and malformed fp_meta/fp_chunk rejected")
+
+
 def main():
     changed()
+    untrusted_messages_rejected()
     host_sends_changes_at_once()
     host_sends_its_start_before_play()
     pause_lands_when_it_reaches_the_viewer()
