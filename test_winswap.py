@@ -126,6 +126,13 @@ class Windowctl(types.ModuleType):
         self.fs_rect = None
         self.vlc = None              # the VLC app's window, once it has one
         self.fail = None             # an exception restore() raises
+        self.fail_minimize = None    # an exception minimize() raises
+        self.found_stream = BROWSER
+        self.find_calls = []
+        self.minimized = set()
+        self.visible = True
+        self.child_rects = {}
+        self.client_rects = {}
 
     def win(self, hwnd):
         return self.windows[hwnd]
@@ -158,7 +165,8 @@ class Windowctl(types.ModuleType):
 
     # the browser
     def find_stream_window(self, preferred=None, title=""):
-        return BROWSER
+        self.find_calls.append((preferred, title))
+        return preferred or self.found_stream
 
     def restore(self, hwnd):
         if self.fail is not None:
@@ -166,10 +174,27 @@ class Windowctl(types.ModuleType):
         self.calls.append(("restore", hwnd))
 
     def minimize(self, hwnd):
+        if self.fail_minimize is not None:
+            raise self.fail_minimize
         self.calls.append(("minimize", hwnd))
+
+    def bring_forward(self, hwnd):
+        self.calls.append(("bring_forward", hwnd))
 
     def is_valid(self, hwnd):
         return True
+
+    def is_visible(self, hwnd):
+        return self.visible
+
+    def is_minimized(self, hwnd):
+        return hwnd in self.minimized
+
+    def child_rect(self, hwnd, cls):
+        return self.child_rects.get((hwnd, cls))
+
+    def client_rect(self, hwnd):
+        return self.client_rects.get(hwnd)
 
     def list_windows(self):
         return []
@@ -237,7 +262,13 @@ def make():
     app._choose_file()
     app.embedded.playing = True
     wc.calls.clear()
-    wc.vlc = wc.fail = None
+    wc.vlc = wc.fail = wc.fail_minimize = None
+    wc.found_stream = BROWSER
+    wc.find_calls.clear()
+    wc.minimized.clear()
+    wc.visible = True
+    wc.child_rects.clear()
+    wc.client_rects.clear()
     log.lines.clear()
     return app, app.video_win
 
@@ -459,6 +490,126 @@ def test_swap_leaves_a_trace_in_the_log():
     print("swap: each pause and resume leaves a few lines in the log, and only they do")
 
 
+def test_swap_disabled_while_paused_still_unwinds():
+    app, film = make()
+    app._set_fullscreen(True)
+    pause(app)
+    assert film.tkstate == "withdrawn" and not app.fullscreen
+    # User disables swap in Settings while paused
+    app.swap_var.set(False)
+    play(app)
+    assert not app._swapped
+    assert film.tkstate == "normal" and app.fullscreen
+    assert ("minimize", BROWSER) in wc.calls
+    # Next pause with swap off does nothing
+    wc.calls.clear()
+    app._toggle_pause()
+    assert not app._swapped and wc.calls == []
+    # Re-enabling works cleanly on next pause
+    app.embedded.playing = True
+    app.swap_var.set(True)
+    pause(app)
+    assert app._swapped
+    print("swap: disabling swap while paused still unwinds cleanly on resume")
+
+
+def test_stream_hwnd_separation():
+    OTHER = 0xB1
+    TITLES[OTHER] = "Stream 2 - Twitch - Firefox"
+    try:
+        # Automatic mode never pins self.stream_hwnd across swaps
+        app, film = make()
+        assert app.stream_window == "" and app.stream_hwnd is None
+        pause(app)
+        assert app.stream_hwnd is None, "Automatic swap pinned stream_hwnd"
+        assert app._swapped_hwnd == BROWSER
+        play(app)
+        assert app._swapped_hwnd is None
+        wc.found_stream = OTHER
+        wc.find_calls.clear()
+        pause(app)
+        assert wc.find_calls[-1] == (None, ""), wc.find_calls
+        assert app._swapped_hwnd == OTHER and app.stream_hwnd is None
+        # Changing Settings pick mid-pause still minimizes OTHER on resume
+        app._win_map = {"Picked": BROWSER}
+        app.stream_var.set("Picked")
+        app._on_stream_pick()
+        assert app.stream_hwnd == BROWSER
+        wc.calls.clear()
+        play(app)
+        assert ("minimize", OTHER) in wc.calls, wc.calls
+        assert ("minimize", BROWSER) not in wc.calls, wc.calls
+
+        # Measure mode keeps _measure_hwnd separate from stream_hwnd
+        app, film = make()
+        wc.found_stream = OTHER
+        wc.minimized.add(OTHER)
+        rect_fn, _key, err = app._stream_for_measure()
+        assert err == "" and rect_fn is not None
+        assert app.stream_hwnd is None and app._measure_hwnd == OTHER
+        app._win_map = {"Picked": BROWSER}
+        app.stream_var.set("Picked")
+        app._on_stream_pick()
+        wc.calls.clear()
+        app._measure_done()
+        assert ("minimize", OTHER) in wc.calls and ("minimize", BROWSER) not in wc.calls
+    finally:
+        TITLES.pop(OTHER, None)
+    print("swap & measure: stream_hwnd stays strictly for user-pinned picks")
+
+
+def test_swap_failure_rollback_and_resume_resilience():
+    # restore() raises on pause -> film window rolled back (not stranded withdrawn)
+    app, film = make()
+    app._set_fullscreen(True)
+    wc.fail = OSError("access denied")
+    app._toggle_pause()
+    assert not app._swapped
+    assert film.tkstate == "normal" and app.fullscreen, (film.tkstate, app.fullscreen)
+
+    # minimize() raises on resume -> film window still restored and _swapped cleared
+    app, film = make()
+    pause(app)
+    assert film.tkstate == "withdrawn"
+    wc.fail_minimize = OSError("cannot minimize")
+    app._toggle_pause()
+    assert not app._swapped and film.tkstate == "normal", (app._swapped, film.tkstate)
+    print("swap: restore failure rolls back film hide; minimize failure still restores film")
+
+
+def test_picture_rect_guards():
+    app, film = make()
+    _grab, film_rect = app._picture_tools()
+    frame_id = app.video_frame.winfo_id()
+    wc.client_rects[frame_id] = (10, 20, 640, 360)
+    assert film_rect() == (10, 20, 640, 360)
+    # Minimized root top-level window -> None (even when is_visible is True)
+    wc.minimized.add(film.hwnd)
+    assert film_rect() is None
+    wc.minimized.discard(film.hwnd)
+    # Zero-area client rect -> None (prevents ZeroDivisionError in picture_timing)
+    wc.client_rects[frame_id] = (10, 20, 0, 0)
+    assert film_rect() is None
+    # stream_rect zero-area guard
+    wc.client_rects[BROWSER] = (0, 0, 0, 100)
+    stream_rect, _key, err = app._stream_for_measure()
+    assert err == "" and stream_rect() is None
+    wc.client_rects[BROWSER] = (0, 0, 800, 600)
+    assert stream_rect() == (0, 0, 800, 600)
+    print("picture timing: minimized root and zero-area rects return None")
+
+
+def test_hide_video_window_leaves_fullscreen():
+    app, film = make()
+    app._set_fullscreen(True)
+    wc.calls.clear()
+    app._hide_video_window()
+    assert not app.fullscreen
+    assert "unfullscreen" in wc.names(), wc.calls
+    assert film.tkstate == "withdrawn"
+    print("video window: hiding while fullscreen leaves fullscreen before withdrawing")
+
+
 def main():
     test_snapped_film_comes_back_snapped()
     test_maximized_film_comes_back_maximized()
@@ -468,6 +619,11 @@ def main():
     test_closed_or_minimized_film_stays_so()
     test_film_brought_back_by_hand_is_left_there()
     test_swap_leaves_a_trace_in_the_log()
+    test_swap_disabled_while_paused_still_unwinds()
+    test_stream_hwnd_separation()
+    test_swap_failure_rollback_and_resume_resilience()
+    test_picture_rect_guards()
+    test_hide_video_window_leaves_fullscreen()
     print("WINDOWS SWAP TEST PASSED")
 
 

@@ -152,13 +152,13 @@ CONTRACT = {
                       "('hosting_failed', reason, manual); params are ctl.host's arguments "
                       "after relay_url",
         "_hosting_now": "() -> bool; the tunnel is opening: ctl.hosting set, no session yet",
-        "_on_hosting": "(text); queue: the status line and _party.set_host_note(text), unless "
-                       "the start was cancelled",
-        "_on_hosting_ready": "(local, public); queue: ctl.host(local, remember_relay=False) "
+        "_on_hosting": "(text, seq=None); queue: the status line and _party.set_host_note(text), unless "
+                       "the start was cancelled or superseded",
+        "_on_hosting_ready": "(local, public, seq=None); queue: ctl.host(local, remember_relay=False) "
                              "with the saved params, ctl.public_relay = public, "
                              "_session_changed and a save - unless cancelled meanwhile",
-        "_on_hosting_failed": "(reason, manual); queue: the status line and "
-                              "_party.hosting_failed(reason, manual)",
+        "_on_hosting_failed": "(reason, manual, seq=None); queue: the status line and "
+                              "_party.hosting_failed(reason, manual), unless superseded",
         "_cancel_hosting": "(); ctl.stop_hosting(), the status line, _party.refresh()",
         "_open_cloudflared_page": "(); Cloudflare's cloudflared download page, in the browser",
         # devices and the stream list
@@ -266,12 +266,12 @@ CONTRACT = {
                       "UpdateDialog opened unless one is open or an update is running",
         "_on_update_none": "(version); queue: this is the latest version",
         "_on_update_err": "(text); queue: the check failed, and why",
-        "_on_update_progress": "(done, total, name); queue: download progress",
-        "_on_update_step": "(text); queue: an install step to show",
-        "_on_update_installing": "(); queue: past the point where Cancel can stop it",
-        "_on_update_ready": "(); queue: installed; closes the app through _on_close",
-        "_on_update_failed": "(why); queue: the update failed and nothing was changed",
-        "_on_update_cancelled": "(); queue: the download was cancelled",
+        "_on_update_progress": "(done, total, name, seq=None); queue: download progress",
+        "_on_update_step": "(text, seq=None); queue: an install step to show",
+        "_on_update_installing": "(seq=None); queue: past the point where Cancel can stop it",
+        "_on_update_ready": "(seq=None); queue: installed; closes the app through _on_close",
+        "_on_update_failed": "(why, seq=None); queue: the update failed and nothing was changed",
+        "_on_update_cancelled": "(seq=None); queue: the download was cancelled",
     },
     "ui/dialogs.py": {
         "SettingsDialog": "class; the Settings window",
@@ -322,6 +322,7 @@ CONTRACT = {
         "UpdateDialog.show_step": "(text); the progress view's step line",
         "UpdateDialog.set_installing": "(); Cancel disabled from here on",
         "UpdateDialog.show_failed": "(why); the failed view",
+        "UpdateDialog.lift": "(); brings the open dialog back to the front, with the grab",
         "UpdateDialog.close": "(); releases the grab, destroys the window, "
                               "app._update_dialog = None",
     },
@@ -353,8 +354,8 @@ STATE = {
         "_fs_placed",
     ),
     "ui/update.py": (
-        "_update_checking", "_update_offer", "_update_running", "_update_cancel",
-        "_update_line",
+        "_update_checking", "_update_checked", "_update_offer", "_update_running",
+        "_update_installing", "_update_cancel", "_update_line",
     ),
     "ui/dialogs.py": ("SettingsDialog.win", "WatchPartyDialog.win", "UpdateDialog.win"),
 }
@@ -472,21 +473,40 @@ def problems(ui_dir=None):
                 out.append(f"{rel}: Adapter does not define {', '.join(missing)}")
             for name, nodes in defs.items():
                 theirs = base_defs.get(name, [None])[0]
-                if isinstance(theirs, ast.FunctionDef) and isinstance(nodes[0], ast.FunctionDef):
+                if theirs is None:
+                    continue
+                base_fn = isinstance(theirs, (ast.FunctionDef, ast.AsyncFunctionDef))
+                mine_fn = isinstance(nodes[0], (ast.FunctionDef, ast.AsyncFunctionDef))
+                if base_fn != mine_fn:
+                    out.append(f"{rel}: Adapter.{name} is a "
+                               f"{'method' if mine_fn else 'non-method'}, but "
+                               f"PlatformAdapter.{name} is a "
+                               f"{'method' if base_fn else 'non-method'}")
+                elif base_fn and mine_fn:
                     want, got = _shape(theirs, True), _shape(nodes[0], True)
                     if not _same(want, got):
                         out.append(f"{rel}: Adapter.{name}{_show(got)} does not match "
                                    f"PlatformAdapter.{name}{_show(want)}")
 
-    # the queue's handlers exist; VIEWS lists the views
+    # the queue's handlers exist on every platform; VIEWS lists the views
     shell = slots.get("ui/shell.py Shell", [(None, None)])[0][1]
     handlers = _literal(shell, "HANDLERS") if shell else None
     if shell and not isinstance(handlers, dict):
         out.append("ui/shell.py: Shell.HANDLERS is not a plain dict of strings")
-    for kind, method in (handlers or {}).items():
-        if method not in where:
-            out.append(f"ui/shell.py: HANDLERS sends {kind!r} to {method}, which nothing "
-                       f"defines")
+    mixin_names = set(_defs(base.body)) if base is not None else set()
+    for rel, name in MIXINS.items():
+        cls = find_class(rel, name)
+        if cls is not None:
+            mixin_names.update(_defs(cls.body))
+    for rel in ("ui/platform_win.py", "ui/platform_mac.py"):
+        cls = find_class(rel, "Adapter")
+        if cls is None:
+            continue
+        available = mixin_names | set(_defs(cls.body))
+        for kind, method in (handlers or {}).items():
+            if method not in available:
+                out.append(f"ui/shell.py: HANDLERS sends {kind!r} to {method}, which "
+                           f"nothing defines for {rel}")
     main = slots.get("ui/mainwin.py MainWindow", [(None, None)])[0][1]
     views = _literal(main, "VIEWS") if main else None
     if main:

@@ -199,6 +199,10 @@ class PlatformAdapter:
         naming `why` - what asked for it ("" when nothing said)."""
         raise NotImplementedError("_stream_swap")
 
+    def _swap_done(self, seq, show, ok, shown):
+        """Queue handler for a background stream swap finishing (used by
+        macOS's swap worker thread). Default: nothing."""
+
     # --- seam 3b: picture timing -------------------------------------------
 
     def _picture_tools(self):

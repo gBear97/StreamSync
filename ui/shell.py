@@ -17,10 +17,12 @@ put together from the ui mixins and the platform's adapter, and main().
 
 import os
 import queue
+import shutil
 import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import tkinter as tk
@@ -33,8 +35,9 @@ import controller
 import diagnostics
 import hosting
 import matcher
+import session
 from players import VLCError
-from ui import adapter, dialogs, mainwin, theme, update, video, widgets  # noqa: F401
+from ui import adapter, dialogs, mainwin, theme, update, video
 
 
 class Shell(adapter.PlatformAdapter):
@@ -73,6 +76,7 @@ class Shell(adapter.PlatformAdapter):
         self._session_text = ""
         self._party_code = ""        # Join's session code, kept while Watch party is closed
         self._hosting_params = None  # ctl.host's arguments while the tunnel opens
+        self._hosting_seq = 0
         self._film_length = None
         self._pos = (None, None)     # the time and length the last tick read
         self._settings = self._party = self._update_dialog = None
@@ -112,6 +116,7 @@ class Shell(adapter.PlatformAdapter):
             messagebox.showerror("StreamSync - VLC problem", str(e))
             raise SystemExit(1)
         self.ctl = controller.SyncController(self.q, self.embedded)
+        self.ctl.set_mute(self.mute_var.get())
         self.ctl.grab, self.ctl.film_picture_rect = self._picture_tools()
 
         self._load_config()
@@ -126,7 +131,14 @@ class Shell(adapter.PlatformAdapter):
             # Quiet: nobody asked, so it only speaks up when there is
             # something newer. Late-bound: a test may replace _check_updates
             # on the instance.
-            root.after(2500, lambda: self._check_updates(quiet=True))
+            root.after(2500, self._startup_update_check)
+
+    def _startup_update_check(self):
+        if (self._closing or not self.check_updates_var.get()
+                or self._update_running or self._update_checked
+                or self._update_offer is not None):
+            return
+        self._check_updates(quiet=True)
 
     def _init_theme(self):
         theme.init(self._ui_scale(), self._ui_font_family())
@@ -158,11 +170,23 @@ class Shell(adapter.PlatformAdapter):
         return self.ctl.external
 
     def _choose_file(self):
+        if self.ctl.busy:
+            self._set_status("Wait for the current sync to finish before opening another film.")
+            return
+        if self.ctl.session_running():
+            self._set_status("Leave the watch party before opening another film.")
+            return
         path = filedialog.askopenfilename(
             title="Choose the local copy of the film",
             filetypes=[("Video files", "*.mkv *.mp4 *.avi *.mov *.m4v *.ts *.webm *.wmv"),
                        ("All files", "*.*")])
-        if not path:
+        if self._closing or not path:
+            return
+        if self.ctl.busy:
+            self._set_status("Wait for the current sync to finish before opening another film.")
+            return
+        if self.ctl.session_running():
+            self._set_status("Leave the watch party before opening another film.")
             return
         if self.player is self.embedded:
             # Shown (and, on the Mac, handed to libvlc) before the load:
@@ -188,9 +212,11 @@ class Shell(adapter.PlatformAdapter):
 
     def _film_loaded(self, path):
         self._film_length = None
+        self._pos = (None, None)
         self._synced_at = None
         self._sub_shown = None       # another film: its subtitles are read afresh
         self._show_film(Path(path).name, None)
+        self._show_position(None, None, False)
         self._set_sync_state("none")
         self._show_main_state()
         if self._party is not None:
@@ -215,12 +241,15 @@ class Shell(adapter.PlatformAdapter):
         self._show_film(Path(path).name, seconds)
 
     def _apply_player_choice(self):
+        parent = self._settings.win if self._settings is not None else self.root
         if self.player_var.get() == "external":
             err = self.ctl.use_external(self.mute_var.get())
             if err:
-                messagebox.showerror("StreamSync", err)
+                messagebox.showerror("StreamSync", err, parent=parent)
                 self.player_var.set("embedded")
                 return
+            self._fullscreen_from_window()
+            self._was_fullscreen = False
             if self.fullscreen:
                 # leave first: a film window gone fullscreen and then
                 # hidden (or left up, on the Mac) would come back covering
@@ -228,18 +257,26 @@ class Shell(adapter.PlatformAdapter):
                 self._set_fullscreen(False, show=False)
             if self.WITHDRAW_FILM_FOR_EXTERNAL:
                 self.video_win.withdraw()
-        else:
-            try:
-                self.ctl.use_embedded()
-            except VLCError as e:
-                self._set_status(f"The built-in player could not open the film: {e}")
-            else:
-                if self.ctl.video_path:
-                    # The show-and-attach every other way into the built-in
-                    # player does: a film opened while External VLC was in use
-                    # never got a window, and one closed meanwhile stays shut.
-                    self._show_video_window()
+            if self.ctl.video_path:
+                self._show_film(Path(self.ctl.video_path).name, self._film_length)
+            # use_external() already passes mute to its spawn thread; skip a
+            # redundant blocking HTTP set_mute call on the Tk thread.
+            self._show_mute()
+            self._save_config()
+            return
+        try:
+            self.ctl.use_embedded()
+        except VLCError as e:
+            if self.ctl.external is not None:
+                self.ctl.player = self.ctl.external
+            self.player_var.set("external")
+            self._set_status(f"The built-in player could not open the film: {e}")
+            return
         if self.ctl.video_path:
+            # The show-and-attach every other way into the built-in
+            # player does: a film opened while External VLC was in use
+            # never got a window, and one closed meanwhile stays shut.
+            self._show_video_window()
             self._show_film(Path(self.ctl.video_path).name, self._film_length)  # the player's name
         self._on_mute_toggle()
         self._save_config()
@@ -248,7 +285,8 @@ class Shell(adapter.PlatformAdapter):
 
     def _ready(self):
         if not self.ctl.video_path:
-            messagebox.showinfo("StreamSync", "Open a film first.")
+            parent = self._settings.win if self._settings is not None else self.root
+            messagebox.showinfo("StreamSync", "Open a film first.", parent=parent)
             return False
         return True
 
@@ -446,7 +484,26 @@ class Shell(adapter.PlatformAdapter):
             was_playing = self.player.is_playing()
         except Exception:
             was_playing = False
+        was_stopped = False
+        if not was_playing:
+            try:
+                was_stopped = self.player.time() is None
+                if not was_stopped and self.player is self.embedded:
+                    mp = getattr(self.embedded, "mp", None)
+                    if mp is not None:
+                        import players
+                        if players.vlc is not None:
+                            was_stopped = mp.get_state() in (
+                                players.vlc.State.Ended, players.vlc.State.Error,
+                                players.vlc.State.Stopped, players.vlc.State.NothingSpecial)
+            except Exception:
+                was_stopped = False
         self.player.toggle_pause()
+        if was_stopped:
+            try:
+                self.ctl.set_mute(self.mute_var.get())
+            except Exception:
+                pass
         # pausing brings the streamer's window up; resuming brings the film back
         self._stream_swap(was_playing, "Space or a play button")
 
@@ -491,10 +548,13 @@ class Shell(adapter.PlatformAdapter):
         return t is not None and bool(n)
 
     def _seek_to_frac(self, frac):
-        n = self._pos[1]
-        if not n:
+        if not self._can_seek():
             return
-        self.player.seek(frac * n)
+        n = self._pos[1]
+        target = frac * n
+        if n > 1:
+            target = min(target, n - 1)
+        self.player.seek(max(0.0, target))
         self._mark_moved()
 
     def _mark_moved(self):
@@ -556,6 +616,14 @@ class Shell(adapter.PlatformAdapter):
     def _session_changed(self):
         self._party_live = self.ctl.session_running()
         self._show_party_live(self._party_live)
+        sess = getattr(self.ctl, "session", None)
+        if self._party_live and isinstance(sess, session.ViewerSession):
+            offset = getattr(sess, "offset", 0.0)
+        else:
+            offset = getattr(self.ctl, "offset", 0.0)
+        if not isinstance(offset, (int, float)):
+            offset = 0.0
+        self._show_offset(offset)
         if self._party is not None:
             self._party.refresh()
 
@@ -578,6 +646,8 @@ class Shell(adapter.PlatformAdapter):
         `download`), and the session starts from the queue once the
         tunnel's address is live. params: ctl.host's arguments after
         relay_url."""
+        self._hosting_seq += 1
+        seq = self._hosting_seq
         self._hosting_params = params
         q, ctl = self.q, self.ctl
         h = ctl.begin_hosting()          # here, so Cancel finds it at once
@@ -585,28 +655,36 @@ class Shell(adapter.PlatformAdapter):
         def work():
             try:
                 local, public = ctl.open_tunnel(h, exe, download,
-                                                lambda text: q.put(("hosting", text)))
+                                                lambda text: q.put(("hosting", text, seq)))
             except hosting.Cancelled:
                 return
             except Exception as e:
+                if getattr(h, "cancelled", False):
+                    return
                 q.put(("hosting_failed", str(e) or type(e).__name__,
-                       isinstance(e, hosting.DownloadError)))
+                       isinstance(e, hosting.DownloadError), seq))
                 return
-            q.put(("hosting_ready", local, public))
+            if getattr(h, "cancelled", False):
+                return
+            q.put(("hosting_ready", local, public, seq))
         threading.Thread(target=work, daemon=True).start()
 
     def _hosting_now(self):
         """True while this computer's tunnel is opening, before the session."""
         return self.ctl.hosting is not None and self.ctl.session is None
 
-    def _on_hosting(self, text):
+    def _on_hosting(self, text, seq=None):
+        if seq is not None and seq != self._hosting_seq:
+            return
         if not self._hosting_now():
             return                   # cancelled: a step reported late
         self._set_status(text)
         if self._party is not None:
             self._party.set_host_note(text)
 
-    def _on_hosting_ready(self, local, public):
+    def _on_hosting_ready(self, local, public, seq=None):
+        if seq is not None and seq != self._hosting_seq:
+            return
         h = self.ctl.hosting
         if self._hosting_params is None or h is None or h.public_url != public:
             # cancelled while it opened, or an older start's tunnel: the
@@ -617,7 +695,7 @@ class Shell(adapter.PlatformAdapter):
             self.ctl.host(local, remember_relay=False, **params)
         except Exception as e:
             self.ctl.stop_hosting()
-            self._on_hosting_failed(f"could not start ({e})", False)
+            self._on_hosting_failed(f"could not start ({e})", False, seq)
             return
         self.ctl.public_relay = public
         self._session_changed()
@@ -625,13 +703,16 @@ class Shell(adapter.PlatformAdapter):
         self._set_status("Hosting through a free Cloudflare tunnel - Copy invite gives "
                          "your viewers the address and code.")
 
-    def _on_hosting_failed(self, reason, manual):
+    def _on_hosting_failed(self, reason, manual, seq=None):
+        if seq is not None and seq != self._hosting_seq:
+            return
         self._hosting_params = None
         self._set_status(f"Could not host through this computer: {reason}")
         if self._party is not None:
             self._party.hosting_failed(reason, manual)
 
     def _cancel_hosting(self):
+        self._hosting_seq += 1
         self._hosting_params = None
         self.ctl.stop_hosting()
         self._set_status("Hosting cancelled.")
@@ -656,7 +737,7 @@ class Shell(adapter.PlatformAdapter):
 
     def _apply_devices(self, items):
         self._device_items = list(items)
-        if not self.device_var.get():
+        if not self.device_var.get() and items:
             if self.ctl.audio_device:
                 for n in items[1:]:
                     if self.ctl.audio_device.lower() in n.lower():
@@ -664,6 +745,8 @@ class Shell(adapter.PlatformAdapter):
                         break
             if not self.device_var.get():
                 self.device_var.set(items[0])
+                if self.ctl.audio_device:
+                    self.ctl.audio_device = ""
         if self._settings is not None:
             self._settings.set_devices(items)
         self._show_listen(self._device_label(self.device_var.get()))
@@ -724,10 +807,11 @@ class Shell(adapter.PlatformAdapter):
             title="Choose a subtitle file",
             filetypes=[("Subtitles", "*.srt *.ass *.ssa *.sub *.vtt"),
                        ("All files", "*.*")])
-        if path:
-            self.embedded.add_subtitle_file(path)
-            # libvlc lists the new track a moment later
-            self.root.after(600, self._tick_subtitle)
+        if self._closing or not path or self.player is not self.embedded:
+            return
+        self.embedded.add_subtitle_file(path)
+        # libvlc lists the new track a moment later
+        self.root.after(600, self._tick_subtitle)
 
     # --- plumbing ------------------------------------------------------------------
 
@@ -856,15 +940,25 @@ class Shell(adapter.PlatformAdapter):
         # spawned when the user picks it, never on startup
 
     def _on_close(self):
-        if self._closing:
+        if self._closing or getattr(self, "_update_installing", False):
             return                    # the close box, Command-Q and an update can each arrive
         self._closing = True
-        self._close_platform()        # the Mac's swap worker stops before the controller
-        self._cancel_update()
-        self._save_config()
-        self.ctl.close()
-        self._exit_hard = True        # saved and stopped: main() ends the process at once
-        self.root.destroy()
+        try:
+            for label, step in (("close platform", self._close_platform),
+                                ("cancel update", self._cancel_update),
+                                ("save config", self._save_config),
+                                ("close controller", self.ctl.close)):
+                try:
+                    step()
+                except Exception:
+                    diagnostics.log_block(f"close ({label}) failed:",
+                                          traceback.format_exc())
+        finally:
+            self._exit_hard = True    # saved and stopped: main() ends the process at once
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
 
     def _selftest_tour(self):
         """Open and close every dialog once, the way a user reaches it:
@@ -916,49 +1010,55 @@ def _selftest_config():
     """An unattended run must never read the user's film or write their picks."""
     folder = Path(tempfile.mkdtemp(prefix="streamsync-selftest-"))
     controller.CONFIG_PATH = folder / "streamsync.json"
+    return folder
 
 
 def main():
     platform = default_platform()
     # Windows: per-monitor DPI awareness, before any Tk window
     platform.Adapter.prepare_process()
-    if _selftest():
-        # before create_app: _load_config must not see the user's file
-        _selftest_config()
-    root = tk.Tk()
-    # A windowed build has no console: without these, an exception on a
-    # worker thread or in a Tk callback leaves no trace anywhere.
-    diagnostics.install_excepthook()
-    diagnostics.install_tk_hook(root)
-    errors = _selftest_errors(root) if _selftest() else []
-    app = create_app(root, platform)
-    app._present_root()                        # the main window on top, with the keyboard
-    if _selftest():
-        # open and close Settings, Watch party and the Update offer, then
-        # the real close path, which saves only to the temporary config
-        root.after(600, app._selftest_tour)
-        root.after(3000, app._on_close)
-    root.mainloop()
-    if _selftest() or app._exit_hard:
-        code = 0
+    selftest_dir = _selftest_config() if _selftest() else None
+    try:
+        root = tk.Tk()
+        # A windowed build has no console: without these, an exception on a
+        # worker thread or in a Tk callback leaves no trace anywhere.
+        diagnostics.install_excepthook()
+        diagnostics.install_tk_hook(root)
+        errors = _selftest_errors(root) if _selftest() else []
+        app = create_app(root, platform)
+        app._present_root()                    # the main window on top, with the keyboard
         if _selftest():
-            if errors:
-                print(f"SELFTEST FAILED - {len(errors)} error(s) in Tk callbacks (details in "
-                      f"the log), the first: {errors[0]}", file=sys.stderr)
-                code = 1
-            else:
-                # print() with no stdout (a windowed build) does nothing
-                print("SELFTEST OK")
-        # libvlc leaves native threads running that a plain return would
-        # wait on; a check, a quit or an update's restart must never hang.
-        # _on_close has saved the settings and stopped the engine by now.
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                if stream:
-                    stream.flush()
-            except Exception:
-                pass
-        os._exit(code)
+            # open and close Settings, Watch party and the Update offer, then
+            # the real close path, which saves only to the temporary config
+            root.after(600, app._selftest_tour)
+            root.after(3000, app._on_close)
+        root.mainloop()
+        if _selftest() or app._exit_hard:
+            code = 0
+            if _selftest():
+                if errors:
+                    print(f"SELFTEST FAILED - {len(errors)} error(s) in Tk callbacks (details in "
+                          f"the log), the first: {errors[0]}", file=sys.stderr)
+                    code = 1
+                else:
+                    # print() with no stdout (a windowed build) does nothing
+                    print("SELFTEST OK")
+            if selftest_dir is not None:
+                shutil.rmtree(selftest_dir, ignore_errors=True)
+                selftest_dir = None
+            # libvlc leaves native threads running that a plain return would
+            # wait on; a check, a quit or an update's restart must never hang.
+            # _on_close has saved the settings and stopped the engine by now.
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    if stream:
+                        stream.flush()
+                except Exception:
+                    pass
+            os._exit(code)
+    finally:
+        if selftest_dir is not None:
+            shutil.rmtree(selftest_dir, ignore_errors=True)
 
 
 def _selftest_errors(root):

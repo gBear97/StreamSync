@@ -21,7 +21,12 @@ SW_RESTORE = 9
 GWL_STYLE = -16
 GWLP_WNDPROC = -4
 WS_OVERLAPPEDWINDOW = 0x00CF0000
+WS_MAXIMIZE = 0x01000000
+WS_VISIBLE = 0x10000000
+WS_MINIMIZE = 0x20000000
 WS_POPUP = 0x80000000
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
@@ -29,6 +34,7 @@ MONITOR_DEFAULTTONEAREST = 2
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+DWMWA_CLOAKED = 14
 
 # The programs a stream is watched in, known by their process's file name:
 # their window titles end in a dozen ways (Edge's "Microsoft Edge" holds a
@@ -55,6 +61,7 @@ class WINDOWPLACEMENT(ctypes.Structure):
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT,
                              wintypes.WPARAM, wintypes.LPARAM)
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
 def _proto(name, restype, *argtypes, dll=user32):
@@ -94,48 +101,125 @@ _GetClientRect = _proto("GetClientRect", wintypes.BOOL, wintypes.HWND,
                         ctypes.POINTER(wintypes.RECT))
 _ClientToScreen = _proto("ClientToScreen", wintypes.BOOL, wintypes.HWND,
                          ctypes.POINTER(wintypes.POINT))
+_GetWindowRect = _proto("GetWindowRect", wintypes.BOOL, wintypes.HWND,
+                        ctypes.POINTER(wintypes.RECT))
+_SetWindowPos = _proto("SetWindowPos", wintypes.BOOL, wintypes.HWND,
+                       wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                       ctypes.c_int, ctypes.c_int, wintypes.UINT)
+_IsIconic = _proto("IsIconic", wintypes.BOOL, wintypes.HWND)
+_IsZoomed = _proto("IsZoomed", wintypes.BOOL, wintypes.HWND)
+_ShowWindow = _proto("ShowWindow", wintypes.BOOL, wintypes.HWND, ctypes.c_int)
+_IsWindowVisible = _proto("IsWindowVisible", wintypes.BOOL, wintypes.HWND)
+_EnumWindows = _proto("EnumWindows", wintypes.BOOL, WNDENUMPROC, wintypes.LPARAM)
+_EnumChildWindows = _proto("EnumChildWindows", wintypes.BOOL, wintypes.HWND,
+                           WNDENUMPROC, wintypes.LPARAM)
+_GetWindowTextLengthW = _proto("GetWindowTextLengthW", ctypes.c_int,
+                               wintypes.HWND)
+_GetWindowTextW = _proto("GetWindowTextW", ctypes.c_int, wintypes.HWND,
+                         wintypes.LPWSTR, ctypes.c_int)
+_IsWindow = _proto("IsWindow", wintypes.BOOL, wintypes.HWND)
+_BringWindowToTop = _proto("BringWindowToTop", wintypes.BOOL, wintypes.HWND)
+_SetForegroundWindow = _proto("SetForegroundWindow", wintypes.BOOL,
+                              wintypes.HWND)
+_GetWindowThreadProcessId = _proto("GetWindowThreadProcessId", wintypes.DWORD,
+                                   wintypes.HWND,
+                                   ctypes.POINTER(wintypes.DWORD))
+_GetClassNameW = _proto("GetClassNameW", ctypes.c_int, wintypes.HWND,
+                        wintypes.LPWSTR, ctypes.c_int)
+
+try:
+    _dwmapi = ctypes.windll.dwmapi
+    _DwmGetWindowAttribute = _proto(
+        "DwmGetWindowAttribute", ctypes.c_long,
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        dll=_dwmapi)
+except (AttributeError, OSError):
+    _DwmGetWindowAttribute = None
 
 
 def monitor_rect(hwnd):
     """(x, y, w, h) of the monitor this window is on (the nearest one if
-    it is off-screen)."""
+    it is off-screen), or None if Win32 cannot report it."""
     hmon = _MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not hmon:
+        return None
     mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
-    _GetMonitorInfoW(hmon, ctypes.byref(mi))
+    if not _GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return None
     r = mi.rcMonitor
     return (r.left, r.top, r.right - r.left, r.bottom - r.top)
 
 
 def window_rect(hwnd):
+    """(x, y, w, h) of a window's outer frame, or None on failure."""
     rc = wintypes.RECT()
-    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rc))
+    if not _GetWindowRect(hwnd, ctypes.byref(rc)):
+        return None
     return (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
 
 
 def borderless_fullscreen(hwnd):
     """Cover the monitor this window is on, borderless. Returns what
-    unfullscreen() needs to put it back.
+    unfullscreen() needs to put it back (or None if monitor/window
+    geometry could not be read).
 
     Tk's own -fullscreen always lands on the primary monitor, and toggling
     wm overrideredirect makes Tk recreate the OS window - which would pull
     the drawable out from under libvlc. Swapping the frame style in place
     keeps every hwnd alive, and libvlc resizes its picture to match.
     """
+    mon = monitor_rect(hwnd)
+    rect = window_rect(hwnd)
+    if mon is None or rect is None or mon[2] <= 0 or mon[3] <= 0:
+        return None
     style = _GetWindowLongW(hwnd, GWL_STYLE)
-    saved = (style, window_rect(hwnd))
-    x, y, w, h = monitor_rect(hwnd)
-    _SetWindowLongW(hwnd, GWL_STYLE, (style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP)
-    user32.SetWindowPos(wintypes.HWND(hwnd), None, x, y, w, h,
-                        SWP_FRAMECHANGED | SWP_NOZORDER)
-    return saved
+    was_zoomed = bool(_IsZoomed(hwnd))
+    saved_placement = placement(hwnd) if was_zoomed else None
+    x, y, w, h = mon
+    # Clear WS_MAXIMIZE as well as WS_OVERLAPPEDWINDOW: leaving WS_MAXIMIZE on
+    # a WS_POPUP window constrains it to the work area (taskbar stays over it)
+    # and desyncs WINDOWPLACEMENT when unfullscreen() restores the style.
+    _SetWindowLongW(
+        hwnd, GWL_STYLE,
+        (style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE)) | WS_POPUP)
+    _SetWindowPos(hwnd, None, x, y, w, h, SWP_FRAMECHANGED | SWP_NOZORDER)
+    return (style, rect, was_zoomed, saved_placement)
 
 
 def unfullscreen(hwnd, saved):
     """Undo borderless_fullscreen() with the state it handed back."""
-    style, (x, y, w, h) = saved
-    _SetWindowLongW(hwnd, GWL_STYLE, style)
-    user32.SetWindowPos(wintypes.HWND(hwnd), None, x, y, w, h,
-                        SWP_FRAMECHANGED | SWP_NOZORDER)
+    if saved is None:
+        return
+    if len(saved) == 2:
+        style, rect = saved
+        was_zoomed, saved_placement = bool(style & WS_MAXIMIZE), None
+    else:
+        style, rect, was_zoomed, saved_placement = saved
+    cur = _GetWindowLongW(hwnd, GWL_STYLE)
+    vis_min = cur & (WS_VISIBLE | WS_MINIMIZE)
+    restored_style = (style & ~(WS_MAXIMIZE | WS_VISIBLE | WS_MINIMIZE)) | vis_min
+    _SetWindowLongW(hwnd, GWL_STYLE, restored_style)
+    shown = bool(cur & WS_VISIBLE) and not (cur & WS_MINIMIZE) and not _IsIconic(hwnd)
+    if was_zoomed and shown:
+        _SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                      SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE)
+        if (saved_placement is not None
+                and saved_placement[0].showCmd == SW_SHOWMAXIMIZED):
+            put_placement(hwnd, saved_placement)
+        else:
+            if rect is not None:
+                x, y, w, h = rect
+                _SetWindowPos(hwnd, None, x, y, w, h,
+                              SWP_FRAMECHANGED | SWP_NOZORDER)
+            _ShowWindow(hwnd, SW_SHOWMAXIMIZED)
+    elif rect is not None:
+        x, y, w, h = rect
+        flags = SWP_FRAMECHANGED | SWP_NOZORDER | (0 if shown else SWP_NOACTIVATE)
+        _SetWindowPos(hwnd, None, x, y, w, h, flags)
+    else:
+        _SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                      SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE
+                      | (0 if shown else SWP_NOACTIVATE))
 
 
 def placement(hwnd):
@@ -164,21 +248,19 @@ def put_placement(hwnd, saved):
     on the monitor it was on.
     """
     wp, rect = saved
-    hw = wintypes.HWND(hwnd)
     zoomed = wp.showCmd == SW_SHOWMAXIMIZED
-    if user32.IsIconic(hw) or (user32.IsZoomed(hw)
-                               and (not zoomed or window_rect(hwnd) != rect)):
+    if _IsIconic(hwnd) or (_IsZoomed(hwnd)
+                           and (not zoomed or window_rect(hwnd) != rect)):
         # Normal first: a placement set on a window still maximized does
         # not move it, measured in #26 (a browser maximized on one monitor
         # stayed on the other).
-        user32.ShowWindow(hw, SW_SHOWNOACTIVATE)
+        _ShowWindow(hwnd, SW_SHOWNOACTIVATE)
     back = WINDOWPLACEMENT.from_buffer_copy(wp)
     back.showCmd = SW_SHOWMAXIMIZED if zoomed else SW_SHOWNOACTIVATE
     _SetWindowPlacement(hwnd, ctypes.byref(back))
-    if not zoomed:
+    if not zoomed and rect is not None:
         x, y, w, h = rect
-        user32.SetWindowPos(hw, None, x, y, w, h,
-                            SWP_NOZORDER | SWP_NOACTIVATE)
+        _SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
 
 
 def no_activate_on_click(hwnd):
@@ -210,19 +292,30 @@ def foreground():
     return _GetForegroundWindow() or 0
 
 
+def is_cloaked(hwnd):
+    """True if DWM is hiding this window (suspended UWP apps, windows on
+    other Virtual Desktops)."""
+    if not hwnd or _DwmGetWindowAttribute is None:
+        return False
+    cloaked = wintypes.DWORD(0)
+    hr = _DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+    return hr == 0 and bool(cloaked.value)
+
+
 def list_windows():
-    """[(hwnd, title)] for visible, titled top-level windows."""
+    """[(hwnd, title)] for visible, non-cloaked, titled top-level windows."""
     out = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @WNDENUMPROC
     def cb(hwnd, _lparam):
-        if user32.IsWindowVisible(hwnd):
+        if hwnd and _IsWindowVisible(hwnd) and not is_cloaked(hwnd):
             title = window_title(hwnd)
             if title:
                 out.append((int(hwnd), title))
         return True
 
-    user32.EnumWindows(cb, 0)
+    _EnumWindows(cb, 0)
     return out
 
 
@@ -230,73 +323,82 @@ def window_title(hwnd):
     """A window's title; "" for one with none, or one that has gone. Never
     waits on the window's program: another process's title is read from
     what Windows keeps for it."""
-    h = wintypes.HWND(hwnd)
-    n = user32.GetWindowTextLengthW(h)
+    if not hwnd:
+        return ""
+    n = _GetWindowTextLengthW(hwnd)
     if n <= 0:
         return ""
     buf = ctypes.create_unicode_buffer(n + 1)
-    user32.GetWindowTextW(h, buf, n + 1)
+    _GetWindowTextW(hwnd, buf, n + 1)
     return buf.value
 
 
 def is_valid(hwnd):
-    return bool(hwnd) and bool(user32.IsWindow(wintypes.HWND(hwnd)))
+    return bool(hwnd) and bool(_IsWindow(hwnd))
 
 
 def is_minimized(hwnd):
-    return bool(user32.IsIconic(wintypes.HWND(hwnd)))
+    return bool(hwnd) and bool(_IsIconic(hwnd))
 
 
 def restore(hwnd):
-    """Un-minimize and bring to front (foreground is best-effort)."""
-    h = wintypes.HWND(hwnd)
-    user32.ShowWindow(h, SW_RESTORE)
-    user32.BringWindowToTop(h)
-    user32.SetForegroundWindow(h)
+    """Un-minimize if minimized (leaving already-maximized windows
+    maximized) and bring to front (foreground is best-effort)."""
+    if _IsIconic(hwnd):
+        _ShowWindow(hwnd, SW_RESTORE)
+    _BringWindowToTop(hwnd)
+    _SetForegroundWindow(hwnd)
 
 
 def minimize(hwnd):
-    user32.ShowWindow(wintypes.HWND(hwnd), SW_MINIMIZE)
+    _ShowWindow(hwnd, SW_MINIMIZE)
 
 
 def bring_forward(hwnd):
     """Un-minimize a window if it is minimized (left as it is otherwise:
     SW_RESTORE would also un-maximize it) and give it the keyboard. A
     process just started by the one in front - a second launch - may."""
-    h = wintypes.HWND(hwnd)
-    if user32.IsIconic(h):
-        user32.ShowWindow(h, SW_RESTORE)
-    user32.BringWindowToTop(h)
-    user32.SetForegroundWindow(h)
+    if _IsIconic(hwnd):
+        _ShowWindow(hwnd, SW_RESTORE)
+    _BringWindowToTop(hwnd)
+    _SetForegroundWindow(hwnd)
 
 
 def window_pid(hwnd):
     """The process id a window belongs to (0 if it is gone)."""
+    if not hwnd:
+        return 0
     pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+    _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return pid.value
 
 
 def window_class(hwnd):
     """A window's class name: "TkTopLevel" for a Tk toplevel's frame."""
+    if not hwnd:
+        return ""
     buf = ctypes.create_unicode_buffer(256)
-    user32.GetClassNameW(wintypes.HWND(hwnd), buf, len(buf))
-    return buf.value
+    n = _GetClassNameW(hwnd, buf, len(buf))
+    return buf.value[:n] if n > 0 else ""
 
 
 def is_visible(hwnd):
     """Shown, with every window above it in its family shown too: False for
     a withdrawn Tk toplevel and anything inside it."""
-    return bool(hwnd) and bool(user32.IsWindowVisible(wintypes.HWND(hwnd)))
+    return bool(hwnd) and bool(_IsWindowVisible(hwnd))
 
 
 def client_rect(hwnd):
     """(x, y, w, h) of a window's inside - no frame or title bar - in
-    screen pixels."""
+    screen pixels, or None if Win32 cannot report it."""
+    if not hwnd:
+        return None
     rc = wintypes.RECT()
-    _GetClientRect(wintypes.HWND(hwnd), ctypes.byref(rc))
+    if not _GetClientRect(hwnd, ctypes.byref(rc)):
+        return None
     pt = wintypes.POINT(0, 0)
-    _ClientToScreen(wintypes.HWND(hwnd), ctypes.byref(pt))
+    if not _ClientToScreen(hwnd, ctypes.byref(pt)):
+        return None
     return (pt.x, pt.y, rc.right - rc.left, rc.bottom - rc.top)
 
 
@@ -305,19 +407,25 @@ def child_rect(hwnd, class_prefix):
     whose class name starts with class_prefix, or None. libvlc draws the
     film in such a child ("VLC video output ..."), sized to the picture
     itself, without the black bars around it."""
+    if not hwnd:
+        return None
     found = []
 
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    @WNDENUMPROC
     def cb(child, _lparam):
-        if user32.IsWindowVisible(child) and window_class(child).startswith(class_prefix):
+        if (child and _IsWindowVisible(child)
+                and window_class(child).startswith(class_prefix)):
             found.append(int(child))
             return False
         return True
 
-    user32.EnumChildWindows(wintypes.HWND(hwnd), cb, 0)
+    _EnumChildWindows(hwnd, cb, 0)
     if not found:
         return None
-    x, y, w, h = window_rect(found[0])
+    rect = window_rect(found[0])
+    if rect is None:
+        return None
+    x, y, w, h = rect
     return (x, y, w, h) if w > 0 and h > 0 else None
 
 
@@ -325,9 +433,7 @@ def find_by_pid(pid):
     """Best top-level window belonging to a process id."""
     best = None
     for hwnd, title in list_windows():
-        owner = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(owner))
-        if owner.value == pid:
+        if window_pid(hwnd) == pid:
             if "vlc" in title.lower():
                 return hwnd
             if best is None:
@@ -339,9 +445,10 @@ def window_exe(hwnd):
     """The file name of the program a window belongs to, lower case
     ("chrome.exe"); "" if Windows won't say (an elevated process, a
     window gone)."""
-    pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
-    proc = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    pid = window_pid(hwnd)
+    if not pid:
+        return ""
+    proc = _OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not proc:
         return ""
     try:
@@ -355,10 +462,11 @@ def window_exe(hwnd):
 
 
 def find_stream_window(preferred_hwnd=None, title_hint=""):
-    """The stream's browser window: the pinned pick if still alive, else the
-    saved title, else anything that looks like Twitch/Kick, else the one
-    browser window open."""
-    if preferred_hwnd and is_valid(preferred_hwnd):
+    """The stream's browser window: the pinned pick if still alive and
+    visible, else the saved title, else anything that looks like
+    Twitch/Kick, else the one browser window open."""
+    if (preferred_hwnd and is_valid(preferred_hwnd)
+            and is_visible(preferred_hwnd) and not is_cloaked(preferred_hwnd)):
         return preferred_hwnd
     wins = list_windows()
     hint = (title_hint or "").strip().lower()

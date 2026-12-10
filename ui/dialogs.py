@@ -21,6 +21,7 @@ checking the screens against the boards, at any scale.
 """
 
 import math
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
@@ -134,6 +135,28 @@ class _Dialog:
         except tk.TclError:
             pass
 
+    def _screen_bounds(self):
+        """(x0, y0, x1, y1) of the display holding app.root, or None when
+        root sits outside Tk's primary-monitor bounds and the platform has
+        no monitor query."""
+        win, root = self.win, self.app.root
+        if sys.platform == "win32":
+            try:
+                import windowctl
+                rect = windowctl.monitor_rect(int(root.frame(), 16))
+                if rect and rect[2] > 0 and rect[3] > 0:
+                    mx, my, mw, mh = rect
+                    return mx, my, mx + mw, my + mh
+            except Exception:
+                pass
+        sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+        rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        rw, rh = root.winfo_width(), root.winfo_height()
+        cx, cy = rx + rw // 2, ry + rh // 2
+        if 0 <= cx < sw and 0 <= cy < sh:
+            return 0, 0, sw, sh
+        return None
+
     def _place(self):
         # Over the main window rather than wherever the window manager
         # puts a new one (the screen's corner on Windows). Cosmetic: any
@@ -141,11 +164,14 @@ class _Dialog:
         win, root = self.win, self.app.root
         try:
             win.update_idletasks()
-            w = win.winfo_reqwidth()
+            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
             x = root.winfo_rootx() + (root.winfo_width() - w) // 2
             y = root.winfo_rooty() + theme.px(40)
-            x = max(0, min(x, win.winfo_screenwidth() - w))
-            y = max(0, min(y, win.winfo_screenheight() - win.winfo_reqheight() - theme.px(40)))
+            bounds = self._screen_bounds()
+            if bounds is not None:
+                x0, y0, x1, y1 = bounds
+                x = max(x0, min(x, x1 - w))
+                y = max(y0, min(y, y1 - h - theme.px(40)))
             win.geometry(f"+{x}+{y}")
         except (tk.TclError, TypeError, ValueError):
             pass
@@ -301,7 +327,7 @@ class SettingsDialog(_Dialog):
                 ("Built-in player", "embedded",
                  "The most precise sync, with fullscreen controls and subtitles."),
                 ("VLC app", "external", "Plays in your installed VLC's own window instead.")):
-            widgets.Radio(sec, text, app.player_var, value, sub=sub,
+            widgets.Radio(sec, text, app.player_var, value, sub=sub, wrap=inner_w,
                           command=app._apply_player_choice).pack(anchor="w", pady=(px(gap), 0))
 
     def _build_syncing(self, sec, gap, inner_w):
@@ -379,7 +405,7 @@ class SettingsDialog(_Dialog):
                 ("The stream's picture", "picture",
                  "Matches the stream's window side by side, even where a stream's "
                  "picture runs behind its sound.")):
-            widgets.Radio(sec, text, app.line_up_var, value, sub=sub,
+            widgets.Radio(sec, text, app.line_up_var, value, sub=sub, wrap=inner_w,
                           command=app._on_line_up).pack(anchor="w", pady=(px(gap), 0))
         row = _frame(sec)
         row.pack(fill="x", pady=(px(gap), 0))
@@ -455,6 +481,24 @@ class SettingsDialog(_Dialog):
         bar = self._scrollbar.winfo_reqwidth() if self._scrolls else 0
         self._canvas.configure(width=theme.px(self.width) - bar)
 
+    def _scroll_to(self, w):
+        if self._closed or not getattr(self, "_scrolls", False) or not _within(w, self._inner):
+            return
+        # a field's box is its frame, around the entry that takes the keys
+        box = w.master if isinstance(w.master, widgets.Field) else w
+        canvas = self._canvas
+        try:
+            top = box.winfo_rooty() - self._inner.winfo_rooty()
+            bottom = top + box.winfo_height()
+            view, height = canvas.canvasy(0), canvas.winfo_height()
+        except tk.TclError:
+            return
+        margin, step = theme.px(self.GAP), theme.px(SCROLL_STEP)
+        if top - margin < view:
+            canvas.yview_scroll(-math.ceil((view - top + margin) / step), "units")
+        elif bottom + margin > view + height:
+            canvas.yview_scroll(math.ceil((bottom + margin - view - height) / step), "units")
+
     def _follow_focus(self, event):
         # Tab, or a field taking the keyboard back to show its error, can
         # land on a control the scroll area has out of sight: the view
@@ -471,22 +515,9 @@ class SettingsDialog(_Dialog):
         except (tk.TclError, KeyError):
             return
         seen, self._focus_seen = self._focus_seen, str(w)
-        if seen == str(w) or not getattr(self, "_scrolls", False) or not _within(w, self._inner):
+        if seen == str(w):
             return
-        # a field's box is its frame, around the entry that takes the keys
-        box = w.master if isinstance(w.master, widgets.Field) else w
-        canvas = self._canvas
-        try:
-            top = box.winfo_rooty() - self._inner.winfo_rooty()
-            bottom = top + box.winfo_height()
-            view, height = canvas.canvasy(0), canvas.winfo_height()
-        except tk.TclError:
-            return
-        margin, step = theme.px(self.GAP), theme.px(SCROLL_STEP)
-        if top - margin < view:
-            canvas.yview_scroll(-math.ceil((view - top + margin) / step), "units")
-        elif bottom + margin > view + height:
-            canvas.yview_scroll(math.ceil((bottom + margin - view - height) / step), "units")
+        self._scroll_to(w)
 
     def _on_wheel(self, event):
         if not getattr(self, "_scrolls", False):
@@ -513,8 +544,14 @@ class SettingsDialog(_Dialog):
     def _check_hint(self, show):
         text = self.hint_text.get().strip()
         try:
-            controller.parse_time(text)
-            ok = True
+            val = controller.parse_time(text)
+            ok = val is None or (math.isfinite(val) and val >= 0)
+            if ok and text:
+                for part in text.split(":"):
+                    p = float(part)
+                    if not math.isfinite(p) or p < 0:
+                        ok = False
+                        break
         except ValueError:
             ok = False
         if show or ok:
@@ -575,7 +612,13 @@ class SettingsDialog(_Dialog):
         hint_ok = self._check_hint(True) is not None
         interval_ok = self._check_interval(True) is not None
         if not (hint_ok and interval_ok):
-            (self.hint_field if not hint_ok else self.interval_field).entry.focus_set()
+            bad_field = self.hint_field if not hint_ok else self.interval_field
+            bad_field.entry.focus_set()
+            try:
+                self.win.update_idletasks()
+            except tk.TclError:
+                pass
+            self._scroll_to(bad_field)
             return False
         self._apply_hint()
         self._apply_interval()
@@ -669,14 +712,20 @@ class WatchPartyDialog(_Dialog):
             w, h = win.winfo_reqwidth(), win.winfo_reqheight()
             gap = theme.px(self.GAP)
             rx, ry, rw = root.winfo_rootx(), root.winfo_rooty(), root.winfo_width()
-            if rx + rw + gap + w <= win.winfo_screenwidth():
-                x = rx + rw + gap
-            elif rx - gap - w >= 0:
-                x = rx - gap - w
+            bounds = self._screen_bounds()
+            if bounds is not None:
+                x0, y0, x1, y1 = bounds
+                if rx + rw + gap + w <= x1:
+                    x = rx + rw + gap
+                elif rx - gap - w >= x0:
+                    x = rx - gap - w
+                else:
+                    super()._place()
+                    return
+                y = max(y0, min(ry, y1 - h - theme.px(40)))
             else:
-                super()._place()
-                return
-            y = max(0, min(ry, win.winfo_screenheight() - h - theme.px(40)))
+                x = rx + rw + gap
+                y = ry
             win.geometry(f"+{x}+{y}")
         except (tk.TclError, TypeError, ValueError):
             super()._place()
@@ -691,8 +740,9 @@ class WatchPartyDialog(_Dialog):
         # before this one: it went back to "What this computer hears" each
         # time the window was made again. ctl saves it with the settings.
         self.src_var = tk.StringVar(win, value=app.ctl.position_from)
-        self.src_var.trace_add("write", lambda *a: setattr(app.ctl, "position_from",
-                                                           self.src_var.get()))
+        self._src_trace = self.src_var.trace_add(
+            "write", lambda *a: setattr(app.ctl, "position_from", self.src_var.get()))
+        win.bind("<Destroy>", self._on_destroy, add="+")
         self.mic_var = tk.StringVar(win, value=DEFAULT_MIC)
         self.relay_var = tk.StringVar(win, value=app.ctl.relay_url)
         self.tunnel_var = tk.BooleanVar(win, value=app.ctl.host_via != "relay")
@@ -735,9 +785,22 @@ class WatchPartyDialog(_Dialog):
         self._show_built()
         app._populate_mics()
 
+    def _drop_src_trace(self):
+        trace, self._src_trace = self._src_trace, None
+        if trace is not None:
+            try:
+                self.src_var.trace_remove("write", trace)
+            except tk.TclError:
+                pass
+
+    def _on_destroy(self, event):
+        if event.widget is self.win:
+            self._drop_src_trace()
+
     def close(self):
         if not self._closed:
             self.app._party_code = self.join_code.get()
+        self._drop_src_trace()
         super().close()
 
     def _build_idle(self, parent, col_w):
@@ -781,7 +844,7 @@ class WatchPartyDialog(_Dialog):
         # ticked: this computer's relay through a quick tunnel; unticked:
         # the relay server field below the cards
         self.tunnel_check = widgets.Check(b, "Free Cloudflare tunnel", self.tunnel_var,
-                                          sub="StreamSync runs the relay for you")
+                                          sub="StreamSync runs the relay for you", wrap=wrap)
         self.tunnel_check.pack(anchor="w", pady=(px(12), 0))
         self.host_btn = widgets.FlatButton(b, "Start hosting", kind="primary", height=42,
                                            font=theme.font(14, True), command=self._host)
@@ -1034,9 +1097,9 @@ class WatchPartyDialog(_Dialog):
 
     def _host(self):
         app, ctl = self.app, self.app.ctl
-        self._host_feedback()
-        if not ctl.video_path:
+        if self._closed or not ctl.video_path or app._session_running() or app._hosting_now():
             return
+        self._host_feedback()
         try:
             delay = float(self.delay_field.get().strip())
         except ValueError:
@@ -1075,10 +1138,25 @@ class WatchPartyDialog(_Dialog):
         where it is installed, else downloaded once the user says yes, else
         the way to get it."""
         app = self.app
-        exe, _version, _own = app.ctl.find_cloudflared()
+        if self._closed or app._session_running() or app._hosting_now():
+            return
+        self.host_btn.config(state="disabled")
+        try:
+            exe, _version, _own = app.ctl.find_cloudflared()
+        except Exception as e:
+            if not self._closed:
+                self.refresh()
+                self._host_feedback(error=f"Could not check for cloudflared: {e}")
+            return
+        if self._closed or app._session_running() or app._hosting_now():
+            return
         if exe is None and not self._ask_download():
-            self._host_feedback(note="A Cloudflare tunnel needs cloudflared. " + self._MANUAL,
-                                link=True)
+            if not self._closed:
+                self.refresh()
+                self._host_feedback(note="A Cloudflare tunnel needs cloudflared. " + self._MANUAL,
+                                    link=True)
+            return
+        if self._closed or app._session_running() or app._hosting_now():
             return
         app._save_config()               # the tunnel choice
         app._host_here(params, exe, exe is None)
@@ -1112,17 +1190,25 @@ class WatchPartyDialog(_Dialog):
 
     def _join(self):
         app, ctl = self.app, self.app.ctl
-        self._error(self.join_err, self.join_btn, "")
-        if not ctl.video_path:
+        if self._closed or not ctl.video_path or app._session_running() or app._hosting_now():
             return
+        self._error(self.join_err, self.join_btn, "")
+        self.join_code.set_error(False)
         # an invite pasted as the code: its address goes in the relay field
         given = self.join_code.get().strip()
         address, code = hosting.parse_invite(given)
         if address:
             self.relay_var.set(address)
-        code = code or given.upper()
+            code = code or ""
+        else:
+            code = code or given.upper()
         if code != given:
             self.join_code.set(code)
+        if not code:
+            self.join_code.set_error(True)
+            self.join_code.entry.focus_set()
+            self._error(self.join_err, self.join_btn, "Enter the host's session code.")
+            return
         relay = self._relay(self.join_err, self.join_btn)
         if relay is None:
             return
@@ -1360,10 +1446,14 @@ def _gallery(argv=None):
         def session_running(self):
             return self.session is not None
 
-        def host(self, relay, pw, from_player, mic_name, delay_hint, title):
-            print(f"ctl.host({relay!r}, {pw!r}, from_player={from_player}, "
+        def host(self, relay, password=None, from_player=False, mic_name=None,
+                 delay_hint=10.0, title="", remember_relay=True):
+            print(f"ctl.host({relay!r}, {password!r}, from_player={from_player}, "
                   f"mic_name={mic_name!r}, delay_hint={delay_hint}, title={title!r})")
             self.session = Session(False)
+
+        def find_cloudflared(self):
+            return None, None, False
 
         def join(self, relay, code, pw, mute):
             print(f"ctl.join({relay!r}, {code!r}, {pw!r}, {mute})")
@@ -1428,6 +1518,9 @@ def _gallery(argv=None):
 
         def _session_running(self):
             return self.ctl.session_running()
+
+        def _hosting_now(self):
+            return False
 
         def _session_changed(self):
             if self._party:

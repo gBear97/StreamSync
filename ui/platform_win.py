@@ -37,6 +37,38 @@ def _named(hwnd):
     return f"{hwnd:#x} {windowctl.window_title(hwnd)!r}"
 
 
+_dwm_set_attr = None
+_get_ancestor = None
+
+
+def _dwm_set_window_attribute():
+    global _dwm_set_attr
+    if _dwm_set_attr is None:
+        import ctypes
+        from ctypes import wintypes
+        _dwm_set_attr = ctypes.WINFUNCTYPE(
+            ctypes.c_long, wintypes.HWND, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD
+        )(("DwmSetWindowAttribute", ctypes.windll.dwmapi))
+    return _dwm_set_attr
+
+
+def _get_root_hwnd(hwnd):
+    """Top-level ancestor of a child HWND (Win32 GetAncestor GA_ROOT = 2),
+    or None if Win32 is unavailable (e.g. off-Windows test fakes)."""
+    global _get_ancestor
+    try:
+        if _get_ancestor is None:
+            import ctypes
+            from ctypes import wintypes
+            _get_ancestor = ctypes.WINFUNCTYPE(
+                wintypes.HWND, wintypes.HWND, wintypes.UINT
+            )(("GetAncestor", ctypes.windll.user32))
+        return _get_ancestor(hwnd, 2) or None
+    except Exception:
+        return None
+
+
 class Adapter(adapter.PlatformAdapter):
     NAME = "windows"
     FILM_CONTROLS = True
@@ -72,7 +104,9 @@ class Adapter(adapter.PlatformAdapter):
             pass
 
     def _init_platform(self):
-        self.stream_hwnd = None      # pinned stream browser window
+        self.stream_hwnd = None      # user-pinned stream browser window (stream_window != "")
+        self._swapped_hwnd = None    # stream window restored by the active pause swap
+        self._measure_hwnd = None    # stream window unminimized by picture timing
         self._win_map = {}
         self._ext_hwnd = None
         self._fs_saved = None        # frame style + rect fullscreen replaced
@@ -122,9 +156,9 @@ class Adapter(adapter.PlatformAdapter):
             toplevel.update_idletasks()
             hwnd = int(toplevel.frame(), 16)
             on = ctypes.c_int(1)
+            set_attr = _dwm_set_window_attribute()
             for attr in (20, 19):
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(
-                        hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                if set_attr(hwnd, attr, ctypes.byref(on), ctypes.sizeof(on)) == 0:
                     break
         except Exception:
             pass
@@ -167,7 +201,10 @@ class Adapter(adapter.PlatformAdapter):
         self.video_win.update_idletasks()
         hwnd = int(self.video_win.frame(), 16)
         if flag:
-            self._fs_saved = windowctl.borderless_fullscreen(hwnd)
+            saved = windowctl.borderless_fullscreen(hwnd)
+            if saved is None:
+                return
+            self._fs_saved = saved
             self.video_win.lift()
             self._fullscreen_entered()
         else:
@@ -227,9 +264,12 @@ class Adapter(adapter.PlatformAdapter):
 
     def _on_stream_pick(self, _event=None):
         title = self.stream_var.get()
-        self.stream_hwnd = self._win_map.get(title)
+        self.stream_hwnd = self._win_map.get(title) if title else None
         self.stream_window = title
         self._save_config()
+
+    def _pinned_stream_hwnd(self):
+        return self.stream_hwnd if self.stream_window else None
 
     # --- seam 3b: picture timing -------------------------------------------
 
@@ -238,23 +278,33 @@ class Adapter(adapter.PlatformAdapter):
         # picture; the frame is the fallback. Win32 only from here on, so
         # the controller's threads may call it.
         frame = self.video_frame.winfo_id()
+        try:
+            top = int(self.video_win.frame(), 16)
+        except Exception:
+            top = None
 
         def film_picture_rect():
             if not windowctl.is_visible(frame):
                 return None
-            return (windowctl.child_rect(frame, "VLC video output")
+            root = _get_root_hwnd(frame) or top
+            if root and windowctl.is_minimized(root):
+                return None
+            rect = (windowctl.child_rect(frame, "VLC video output")
                     or windowctl.client_rect(frame))
+            if not rect or rect[2] <= 0 or rect[3] <= 0:
+                return None
+            return rect
         return screencap.grab, film_picture_rect
 
     def _stream_for_measure(self):
-        hwnd = windowctl.find_stream_window(self.stream_hwnd, self.stream_window)
+        hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(), self.stream_window)
         if hwnd is None:
             return None, "", ("Couldn't find the stream window - pick it in Settings > "
                               "Stream window (Refresh lists what's open).")
-        self.stream_hwnd = hwnd
         # A browser draws nothing while minimized or covered, so it comes up
         # for the measurement; minimized before, it goes back after.
         self._measure_restore = windowctl.is_minimized(hwnd)
+        self._measure_hwnd = hwnd if self._measure_restore else None
         windowctl.bring_forward(hwnd)
         diagnostics.log(f"picture: timing the stream window {_named(hwnd)}")
 
@@ -262,22 +312,26 @@ class Adapter(adapter.PlatformAdapter):
             if (not windowctl.is_valid(hwnd) or windowctl.is_minimized(hwnd)
                     or not windowctl.is_visible(hwnd)):
                 return None
-            return windowctl.client_rect(hwnd)
+            rect = windowctl.client_rect(hwnd)
+            if not rect or rect[2] <= 0 or rect[3] <= 0:
+                return None
+            return rect
         return stream_rect, picture_timing.channel_key(windowctl.window_title(hwnd)), ""
 
     def _measure_done(self):
-        hwnd, self._measure_restore = self.stream_hwnd if self._measure_restore else None, False
+        hwnd, self._measure_hwnd = self._measure_hwnd, None
+        self._measure_restore = False
         if hwnd and windowctl.is_valid(hwnd) and not self._swapped:
             windowctl.minimize(hwnd)
 
     def _note_stream(self):
-        hwnd = windowctl.find_stream_window(self.stream_hwnd, self.stream_window)
+        hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(), self.stream_window)
         if hwnd:
             self.ctl.set_stream_key(picture_timing.channel_key(windowctl.window_title(hwnd)))
 
     def _stream_swap(self, show, why=""):
         """Show the stream's browser window during pauses; hide it again after."""
-        if not self.swap_var.get() or show == self._swapped or not self.ctl.video_path:
+        if (show and not self.swap_var.get()) or show == self._swapped or not self.ctl.video_path:
             return
         # A line for each step: on the PC, the browser was minimized during
         # a pause, and with nothing in the log nobody could tell whether a
@@ -286,41 +340,66 @@ class Adapter(adapter.PlatformAdapter):
                         + (f" ({why})" if why else ""))
         try:
             if show:
-                hwnd = windowctl.find_stream_window(self.stream_hwnd,
+                hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(),
                                                     self.stream_window)
                 if hwnd is None:
                     diagnostics.log("swap: no stream window found")
                     self._set_status("Couldn't find the stream window - pick it in "
                                      "Settings > Stream window (Refresh lists what's open).")
                     return
-                self.stream_hwnd = hwnd
+                hid_embedded = False
+                hid_ext = None
                 if self.player is self.embedded:
                     self._swap_hide_film()
+                    hid_embedded = True
                 elif self.external is not None and self.external.proc:
                     self._ext_hwnd = windowctl.find_by_pid(self.external.proc.pid)
                     if self._ext_hwnd:
                         windowctl.minimize(self._ext_hwnd)
+                        hid_ext = self._ext_hwnd
                         diagnostics.log(f"swap: VLC window {_named(self._ext_hwnd)} "
                                         "minimized")
                     else:
                         diagnostics.log("swap: no VLC window found to minimize")
-                windowctl.restore(hwnd)
-                diagnostics.log(f"swap: stream window {_named(hwnd)} restored")
+                try:
+                    windowctl.restore(hwnd)
+                except Exception:
+                    if hid_embedded:
+                        saved, self._film_placement = self._film_placement, None
+                        try:
+                            self._swap_show_film(saved)
+                        except Exception:
+                            pass
+                    elif hid_ext and windowctl.is_valid(hid_ext):
+                        try:
+                            windowctl.restore(hid_ext)
+                        except Exception:
+                            pass
+                    raise
+                self._swapped_hwnd = hwnd
                 self._swapped = True
+                diagnostics.log(f"swap: stream window {_named(hwnd)} restored")
             else:
-                if self.stream_hwnd and windowctl.is_valid(self.stream_hwnd):
-                    windowctl.minimize(self.stream_hwnd)
-                    diagnostics.log(f"swap: stream window {_named(self.stream_hwnd)} "
-                                    "minimized")
+                swapped, self._swapped_hwnd = self._swapped_hwnd, None
+                if swapped and windowctl.is_valid(swapped):
+                    try:
+                        windowctl.minimize(swapped)
+                        diagnostics.log(f"swap: stream window {_named(swapped)} "
+                                        "minimized")
+                    except Exception as e:
+                        diagnostics.log(f"swap: minimizing stream window "
+                                        f"{_named(swapped)} failed: {e}")
                 else:
                     diagnostics.log("swap: the stream window has gone; nothing to minimize")
                 saved, self._film_placement = self._film_placement, None
-                if self.player is self.embedded:
-                    self._swap_show_film(saved)
-                elif self._ext_hwnd and windowctl.is_valid(self._ext_hwnd):
-                    windowctl.restore(self._ext_hwnd)
-                    diagnostics.log(f"swap: VLC window {_named(self._ext_hwnd)} restored")
-                self._swapped = False
+                try:
+                    if self.player is self.embedded:
+                        self._swap_show_film(saved)
+                    elif self._ext_hwnd and windowctl.is_valid(self._ext_hwnd):
+                        windowctl.restore(self._ext_hwnd)
+                        diagnostics.log(f"swap: VLC window {_named(self._ext_hwnd)} restored")
+                finally:
+                    self._swapped = False
         except Exception as e:
             diagnostics.log_block("swap failed:", traceback.format_exc())
             self._set_status(f"Window swap failed: {e}")

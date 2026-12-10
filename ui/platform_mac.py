@@ -234,11 +234,11 @@ class Adapter(adapter.PlatformAdapter):
         `show` is there for the shared signature: here the window is always
         shown. There is no early return when nothing changes, either:
         asking again is how a dropped request is put right."""
+        self.fullscreen = bool(flag)
         if not flag:
             # the bar joins every Space: hide it before the window leaves,
             # and before _stream_swap queues the browser
             self._hide_fs_bar()
-        self.fullscreen = bool(flag)
         if self.embedded.embedded:
             # The video lives in our own window now, so fullscreen is
             # the window's, not libvlc's - set_fullscreen only works
@@ -279,6 +279,13 @@ class Adapter(adapter.PlatformAdapter):
         """
         if self._fs_until is None:
             return
+        withdrawn = self.video_win.state() == "withdrawn"
+        if withdrawn and not self.fullscreen:
+            # The window was hidden while leaving fullscreen: stop retrying
+            # against a withdrawn NSWindow and never flip fullscreen back on.
+            self._fs_until = None
+            self._left_fullscreen.set()
+            return
         now = time.monotonic()
         if now < self._fs_retry:
             return
@@ -286,13 +293,13 @@ class Adapter(adapter.PlatformAdapter):
             self._fs_until = None
         elif now >= self._fs_until:
             self._fs_until = None
-            self.fullscreen = not self.fullscreen
+            self.fullscreen = False if withdrawn else (not self.fullscreen)
         else:
             self._fs_retry = now + FULLSCREEN_RETRY
             self.video_win.attributes("-fullscreen", self.fullscreen)
             return
         self._left_fullscreen.set()
-        if self.fullscreen:
+        if self.fullscreen and self.video_win.state() != "withdrawn":
             # settled in fullscreen, now that the screen shows it: the
             # film takes the keyboard and shows the bar - a fullscreen
             # handed back after a stream pause included
@@ -305,7 +312,8 @@ class Adapter(adapter.PlatformAdapter):
         # is still checking, and only once the film is in our window:
         # before that, fullscreen is libvlc's own, which the window knows
         # nothing of.
-        if self._fs_until is None and self.embedded.embedded:
+        emb = getattr(self, "embedded", None)
+        if self._fs_until is None and emb is not None and emb.embedded:
             self.fullscreen = self._window_fullscreen()
 
     def _bar_allowed(self):
@@ -372,7 +380,7 @@ class Adapter(adapter.PlatformAdapter):
         _swap_worker and come back through self.q as a "swapdone" event.
         """
         show = bool(show)
-        if not self.swap_var.get() or not self.ctl.video_path \
+        if (show and not self.swap_var.get()) or not self.ctl.video_path \
                 or show == self._swap_target:
             return
         self._swap_target = show
@@ -381,6 +389,7 @@ class Adapter(adapter.PlatformAdapter):
                         + (f" ({why})" if why else ""))
         embedded = self.player is self.embedded
         if show and embedded:
+            self._fullscreen_from_window()
             if self.fullscreen:
                 # Leave fullscreen before the browser is raised: a
                 # fullscreen window would keep it behind the film. The
@@ -419,6 +428,8 @@ class Adapter(adapter.PlatformAdapter):
                             "called off")
             self._repay_fullscreen()
             self._left_fullscreen.set()
+            if not self._swapped:
+                return
         self._swap_q.put((self._swap_seq, show, embedded))
 
     def _resolve_stream_app(self):
@@ -535,8 +546,8 @@ class Adapter(adapter.PlatformAdapter):
             self._swap_target = self._swapped
 
     def _repay_fullscreen(self):
-        if self._was_fullscreen and self.player is self.embedded:
-            self._was_fullscreen = False   # debt paid
+        was, self._was_fullscreen = self._was_fullscreen, False
+        if was and self.player is self.embedded:
             self._set_fullscreen(True)
             diagnostics.log("swap: fullscreen given back")
 

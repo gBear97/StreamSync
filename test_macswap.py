@@ -411,6 +411,19 @@ class Osascript:
 
 
 reports = []                   # the thread each diagnostics report ran on
+_created_apps = []             # every app created by make(), for thread cleanup
+
+
+def _stop_apps():
+    for app in _created_apps:
+        try:
+            app._close_platform()
+            t = getattr(app, "_swap_thread", None)
+            if t is not None and t.is_alive():
+                t.join(timeout=2.0)
+        except Exception:
+            pass
+    _created_apps.clear()
 
 
 def make(film=True, attach=True, **osa):
@@ -439,6 +452,7 @@ def make(film=True, attach=True, **osa):
     log = Log(log_report=log_report)
     patch("diagnostics", log)
     app = shell.create_app(Root(), platform=platform_mac)
+    _created_apps.append(app)
     app.log = log
     app.embedded.attach_ok = attach
     settle = app._swap_done
@@ -999,13 +1013,14 @@ def test_pause_waits_for_a_film_still_entering_fullscreen():
             "a pause waited for the Tk side before raising the browser"
         assert pump(app, lambda: app._swapped)
 
-        # ...nor for a fullscreen the app never asked for and is not
-        # settling (the green button): nothing would ever end that wait
+        # ...and for a fullscreen the green button made: _stream_swap reads
+        # the window first, leaves fullscreen, and raises the browser promptly
         app, mac = make()
         app.video_win.fullscreen = True
         app._stream_swap(True)
         assert wait_for(lambda: "activate_app" in mac.names()), \
             "a pause waited on a fullscreen that nothing is settling"
+        assert fullscreen(app) == (False, False) and app._was_fullscreen
     finally:
         platform_mac.FULLSCREEN_SETTLE = settle
     print("fullscreen: a pause waits for a film that is still entering it")
@@ -1018,6 +1033,7 @@ def test_overtaken_pause_is_called_off():
     mac.delay = 0.3                     # System Events takes its time
     waiting = parked(app)
     raised, changes = activated(mac), app.video_win.changes
+    hides_before = mac.names().count("hide_app")
     app._stream_swap(True)
     assert fullscreen(app) == (False, True) and waiting.wait(2.0), \
         "the pause is not waiting"
@@ -1027,6 +1043,8 @@ def test_overtaken_pause_is_called_off():
     idle(app, 1.5)
     assert activated(mac) == raised, \
         f"the browser was raised for a pause already over: {mac.names()}"
+    assert mac.names().count("hide_app") == hides_before, \
+        f"overtaken pause hid a browser that was never raised: {mac.names()}"
     assert app.video_win.changes == changes, \
         "the film dropped out of fullscreen for a pause already over"
     assert fullscreen(app) == (True, True) and not app._was_fullscreen
@@ -1434,34 +1452,110 @@ def test_swap_leaves_a_trace_in_the_log():
     print("swap: each pause and resume leaves a few lines in the log, and only they do")
 
 
+def test_swap_disabled_while_paused_still_unwinds():
+    app, mac = make()
+    app._toggle_fullscreen()
+    assert quiet_fullscreen(app)
+    app._stream_swap(True)
+    assert pump(app, lambda: app._swapped)
+    assert fullscreen(app) == (False, False) and app._was_fullscreen
+    # User unticks "Show the stream while the film is paused" while paused
+    app.swap_var.set(False)
+    app._stream_swap(False)
+    assert pump(app, lambda: not app._swapped and app.fullscreen), mac.names()
+    assert fullscreen(app) == (True, True) and not app._was_fullscreen
+    assert app._swap_target is False
+    # Subsequent pause does nothing while swap_var is False
+    calls = len(mac.calls)
+    app._stream_swap(True)
+    idle(app, 0.15)
+    assert len(mac.calls) == calls and not app._swapped
+    # Re-enabling works cleanly on the next pause
+    app.swap_var.set(True)
+    app._stream_swap(True)
+    assert pump(app, lambda: app._swapped)
+    print("swap: disabling swap while paused still unwinds cleanly on resume")
+
+
+def test_green_button_fullscreen_swap_round_trip():
+    # Green-button enter before pause: pause leaves it and resume gives it back
+    app, mac = make()
+    app.video_win.fullscreen = True
+    assert fullscreen(app) == (False, True)
+    app._stream_swap(True)
+    assert pump(app, lambda: app._swapped)
+    assert fullscreen(app) == (False, False) and app._was_fullscreen
+    app._stream_swap(False)
+    assert pump(app, lambda: not app._swapped and app.fullscreen)
+    assert fullscreen(app) == (True, True) and not app._was_fullscreen
+
+    # Green-button exit before pause: pause does not falsely record fullscreen debt
+    app, mac = make()
+    app._toggle_fullscreen()
+    assert quiet_fullscreen(app) and fullscreen(app) == (True, True)
+    app.video_win.fullscreen = False
+    app._stream_swap(True)
+    assert pump(app, lambda: app._swapped)
+    assert not app._was_fullscreen
+    app._stream_swap(False)
+    assert pump(app, lambda: not app._swapped)
+    assert fullscreen(app) == (False, False)
+    print("fullscreen: green-button enter and exit stay in sync across stream swap")
+
+
+def test_repay_fullscreen_clears_debt_after_external_switch():
+    app, mac = make()
+    app._toggle_fullscreen()
+    assert quiet_fullscreen(app)
+    app._stream_swap(True)
+    assert pump(app, lambda: app._swapped) and app._was_fullscreen
+    app.ctl.player = External()
+    app._repay_fullscreen()
+    assert not app._was_fullscreen, "stale _was_fullscreen debt survived external switch"
+    print("fullscreen: _repay_fullscreen clears debt even when external player is active")
+
+
 def main():
-    test_fullscreen_goes_through_the_film_window()
-    test_failed_swap_gives_fullscreen_back()
-    test_failed_swap_is_not_rerun_by_every_sync()
-    test_refused_swap_leaves_things_as_they_were()
-    test_swap_runs_off_the_tk_thread()
-    test_browser_is_looked_up_again()
-    test_rapid_toggles_collapse()
-    test_fullscreen_debt_survives_overlapping_swaps()
-    test_dropped_fullscreen_request_is_made_again()
-    test_pause_waits_for_a_film_still_entering_fullscreen()
-    test_overtaken_pause_is_called_off()
-    test_worker_stops_before_the_controller_closes()
-    test_switch_to_embedded_shows_the_film_window()
-    test_settled_fullscreen_gives_the_film_the_keyboard()
-    test_leaving_hides_the_bar_first()
-    test_film_mouse_controls_and_bar()
-    test_held_bar_stands_while_the_app_has_the_keyboard()
-    test_wheel_follows_the_fingers()
-    test_keys_are_bound_everywhere()
-    test_green_button_fullscreen_is_left_in_one_press()
-    test_switch_to_external_leaves_fullscreen()
-    test_no_film_no_fullscreen()
-    test_refused_lookup_says_why()
-    test_nothing_runs_once_closed()
-    test_app_menu_reaches_the_app()
-    test_failed_attach_reports_off_the_tk_thread()
-    test_swap_leaves_a_trace_in_the_log()
+    tests = (
+        test_fullscreen_goes_through_the_film_window,
+        test_failed_swap_gives_fullscreen_back,
+        test_failed_swap_is_not_rerun_by_every_sync,
+        test_refused_swap_leaves_things_as_they_were,
+        test_swap_runs_off_the_tk_thread,
+        test_browser_is_looked_up_again,
+        test_rapid_toggles_collapse,
+        test_fullscreen_debt_survives_overlapping_swaps,
+        test_dropped_fullscreen_request_is_made_again,
+        test_pause_waits_for_a_film_still_entering_fullscreen,
+        test_overtaken_pause_is_called_off,
+        test_worker_stops_before_the_controller_closes,
+        test_switch_to_embedded_shows_the_film_window,
+        test_settled_fullscreen_gives_the_film_the_keyboard,
+        test_leaving_hides_the_bar_first,
+        test_film_mouse_controls_and_bar,
+        test_held_bar_stands_while_the_app_has_the_keyboard,
+        test_wheel_follows_the_fingers,
+        test_keys_are_bound_everywhere,
+        test_green_button_fullscreen_is_left_in_one_press,
+        test_switch_to_external_leaves_fullscreen,
+        test_no_film_no_fullscreen,
+        test_refused_lookup_says_why,
+        test_nothing_runs_once_closed,
+        test_app_menu_reaches_the_app,
+        test_failed_attach_reports_off_the_tk_thread,
+        test_swap_leaves_a_trace_in_the_log,
+        test_swap_disabled_while_paused_still_unwinds,
+        test_green_button_fullscreen_swap_round_trip,
+        test_repay_fullscreen_clears_debt_after_external_switch,
+    )
+    try:
+        for fn in tests:
+            try:
+                fn()
+            finally:
+                _stop_apps()
+    finally:
+        _stop_apps()
     print("MAC SWAP TEST PASSED")
 
 

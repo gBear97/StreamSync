@@ -9,21 +9,22 @@ beside it and writes nothing of theirs. On every OS:
   (the one the lock file names) to come forward;
 - once that process has gone, killed rather than quit, a claim is
   StreamSync again, and the lock file names it;
+- POSIX: a relaunch while a previous instance is shutting down or
+  mid-PID-write retries flock / PID read briefly and never activates a
+  dead PID;
+- Windows: _running_window falls back to any matching TkTopLevel when
+  the lock file's PID is stale after a _note_pid() failure, and
+  _note_pid() logs write errors;
 - `python streamsync.py` with one running exits at once, with 0, without
   starting the app; --diagnose and --selftest still run with one
-  running - CI and the release workflow call them.
+  running - CI and the release workflow call them;
 - only the StreamSync that holds the lock clears away old update
   downloads: not a launch that hands off, nor --selftest, either of which
   could take the running one's download from under it. Each launch here
   gets a temp folder of the test's own, so the user's are never touched.
-
-On Windows the holder shows a Tk window titled StreamSync, and a second
-launch finds it by the lock file's process id. A holder with no window
-yet is waited for: once it is gone the waiting launch is StreamSync, and
-one that never shows a window is reported (in a message box, recorded
-here), not waited on for ever.
 """
 
+import atexit
 import os
 import shutil
 import subprocess
@@ -31,9 +32,11 @@ import sys
 import tempfile
 import threading
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = tempfile.mkdtemp(prefix="streamsync-instance-")
+atexit.register(shutil.rmtree, HOME, True)
 NAME = f"StreamSyncTest{os.getpid()}"
 os.environ["STREAMSYNC_INSTANCE"] = NAME
 # expanduser reads HOME on the Mac and Linux, USERPROFILE on Windows
@@ -115,6 +118,8 @@ def test_first_claim_is_streamsync():
 
 
 def test_second_claim_hands_off():
+    saved_wait = singleinstance.POSIX_WAIT
+    singleinstance.POSIX_WAIT = 0.25
     proc = hold(window=WINDOWS)
     try:
         asked.clear()
@@ -129,6 +134,7 @@ def test_second_claim_hands_off():
         else:
             assert asked == [("pid", proc.pid)], asked
     finally:
+        singleinstance.POSIX_WAIT = saved_wait
         stop(proc)
     asked.clear()
     assert singleinstance.claim() is True, "the lock outlived its holder"
@@ -137,6 +143,137 @@ def test_second_claim_hands_off():
     release()
     print("while another holds it, a claim brings that one forward and is "
           "refused; once it is killed, a claim is StreamSync again")
+
+
+def test_posix_retry_grace_and_pid_checks():
+    if WINDOWS:
+        return
+    saved_wait = singleinstance.POSIX_WAIT
+    try:
+        # 1. Previous instance shuts down within the grace window -> claim succeeds
+        singleinstance.POSIX_WAIT = 2.5
+        proc = hold(window=False)
+        killer = threading.Timer(0.35, proc.kill)
+        try:
+            asked.clear()
+            killer.start()
+            t0 = time.monotonic()
+            assert singleinstance.claim() is True, \
+                "relaunch during shutdown grace should have acquired the lock"
+            assert time.monotonic() - t0 < 2.5
+            assert asked == [], asked
+            assert lock_pid() == os.getpid(), lock_pid()
+        finally:
+            killer.cancel()
+            stop(proc)
+            release()
+
+        # 2. Holder holds flock with empty lock file initially and writes PID
+        #    partway through grace -> claim reads the real live PID
+        delayed_writer = """
+import fcntl, os, time
+import singleinstance
+fd = os.open(singleinstance.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.ftruncate(fd, 0)
+print("locked", flush=True)
+time.sleep(0.25)
+singleinstance._write_pid(fd)
+time.sleep(10)
+"""
+        singleinstance.POSIX_WAIT = 0.6
+        proc2 = subprocess.Popen([sys.executable, "-c", delayed_writer],
+                                 cwd=HERE, stdout=subprocess.PIPE, text=True)
+        try:
+            assert proc2.stdout.readline().strip() == "locked"
+            asked.clear()
+            assert singleinstance.claim() is False
+            assert asked == [("pid", proc2.pid)], asked
+        finally:
+            stop(proc2)
+
+        # 3. Holder keeps a dead PID in the lock file -> _pid_alive rejects it
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(5)
+        dead_pid = dead_proc.pid
+
+        stale_holder = f"""
+import fcntl, os, time
+import singleinstance
+fd = os.open(singleinstance.LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+os.ftruncate(fd, 0)
+os.lseek(fd, 0, os.SEEK_SET)
+os.write(fd, b"{dead_pid}\\n")
+print("locked", flush=True)
+time.sleep(10)
+"""
+        singleinstance.POSIX_WAIT = 0.2
+        proc3 = subprocess.Popen([sys.executable, "-c", stale_holder],
+                                 cwd=HERE, stdout=subprocess.PIPE, text=True)
+        try:
+            assert proc3.stdout.readline().strip() == "locked"
+            asked.clear()
+            assert singleinstance.claim() is False
+            assert asked == [], f"activated dead pid: {asked}"
+        finally:
+            stop(proc3)
+    finally:
+        singleinstance.POSIX_WAIT = saved_wait
+    print("POSIX: shutdown grace retry, delayed PID write, and dead-PID guard OK")
+
+
+def test_windows_stale_pid_fallback_and_note_pid_logging():
+    """Cross-platform unit test for _running_window() fallback and _note_pid() logging."""
+    mine = os.getpid()
+    other_a = mine + 1001
+    other_b = mine + 1002
+    stale = mine + 9999
+
+    fake_wctl = types.ModuleType("windowctl")
+    windows = [
+        (0x101, "StreamSync", "TkTopLevel", mine),       # our own process -> ignore
+        (0x102, "StreamSync", "Notepad", other_a),       # wrong class -> ignore
+        (0x103, "Other App", "TkTopLevel", other_a),     # wrong title -> ignore
+        (0x104, "StreamSync", "TkTopLevel", other_a),    # valid running instance A
+        (0x105, "StreamSync - first-run check", "TkTopLevel", other_b),  # instance B
+    ]
+    fake_wctl.list_windows = lambda: [(h, t) for h, t, _c, _p in windows]
+    fake_wctl.window_class = lambda h: {w[0]: w[2] for w in windows}[h]
+    fake_wctl.window_pid = lambda h: {w[0]: w[3] for w in windows}[h]
+
+    had_wctl = "windowctl" in sys.modules
+    saved_wctl = sys.modules.get("windowctl")
+    saved_lock = singleinstance.LOCK_PATH
+    saved_log = singleinstance._log
+    logged = []
+    try:
+        sys.modules["windowctl"] = fake_wctl
+        # Exact PID match wins even when another TkTopLevel comes earlier
+        assert singleinstance._running_window(other_b) == 0x105
+        assert singleinstance._running_window(other_a) == 0x104
+        # Stale PID (e.g. after _note_pid() failed) falls back to matching TkTopLevel
+        assert singleinstance._running_window(stale) == 0x104
+        # None PID matches first non-mine TkTopLevel
+        assert singleinstance._running_window(None) == 0x104
+
+        # If only our own window / non-matching windows exist, returns None
+        windows[:] = windows[:3]
+        assert singleinstance._running_window(stale) is None
+
+        # _note_pid() logs OSError instead of swallowing silently
+        singleinstance._log = logged.append
+        singleinstance.LOCK_PATH = os.path.join(HOME, "no-such-dir", "lock")
+        singleinstance._note_pid()
+        assert any("could not write single-instance lock file" in m for m in logged), logged
+    finally:
+        if had_wctl:
+            sys.modules["windowctl"] = saved_wctl
+        else:
+            sys.modules.pop("windowctl", None)
+        singleinstance.LOCK_PATH = saved_lock
+        singleinstance._log = saved_log
+    print("Windows: stale-PID TkTopLevel fallback and _note_pid() error logging OK")
 
 
 def test_windows_waits_for_the_running_one():
@@ -261,13 +398,19 @@ def test_streamsync_py_with_one_running():
 
 
 def main():
-    stub_hand_off()
-    test_first_claim_is_streamsync()
-    test_second_claim_hands_off()
-    test_windows_waits_for_the_running_one()
-    test_streamsync_py_clears_old_downloads()
-    test_streamsync_py_with_one_running()
-    print("SINGLE INSTANCE TEST PASSED")
+    try:
+        stub_hand_off()
+        test_first_claim_is_streamsync()
+        test_second_claim_hands_off()
+        test_posix_retry_grace_and_pid_checks()
+        test_windows_stale_pid_fallback_and_note_pid_logging()
+        test_windows_waits_for_the_running_one()
+        test_streamsync_py_clears_old_downloads()
+        test_streamsync_py_with_one_running()
+        print("SINGLE INSTANCE TEST PASSED")
+    finally:
+        release()
+        shutil.rmtree(HOME, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -143,6 +143,30 @@ def contract_holds():
     found = contract.problems()
     check("ui/contract.py: every name defined once, in its owner", found, [])
     check("ui/contract.py lists names", len(contract.CONTRACT) >= 5)
+    # Verify per-platform handler check and method-vs-non-method mismatch detection
+    with tempfile.TemporaryDirectory(prefix="streamsync-contract-test-") as tmp:
+        dst = Path(tmp)
+        for p in (HERE / "ui").glob("*.py"):
+            (dst / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
+        # 1. Remove _swap_done from PlatformAdapter so Windows lacks it
+        ap = dst / "adapter.py"
+        orig_ap = ap.read_text(encoding="utf-8")
+        ap.write_text(orig_ap.replace("    def _swap_done(self, seq, show, ok, shown):",
+                                      "    def _unused_stub(self, seq, show, ok, shown):"),
+                      encoding="utf-8")
+        probs = contract.problems(dst)
+        check("contract catches handler missing on Windows adapter",
+              any("_swap_done" in line and "platform_win.py" in line for line in probs), True)
+        ap.write_text(orig_ap, encoding="utf-8")
+        # 2. Override a PlatformAdapter method with a non-method attribute on Mac
+        mp = dst / "platform_mac.py"
+        orig_mp = mp.read_text(encoding="utf-8")
+        mp.write_text(orig_mp.replace("    def _wheel_sign(self):",
+                                      "    _wheel_sign = 1\n    def _wheel_sign_unused(self):"),
+                      encoding="utf-8")
+        probs = contract.problems(dst)
+        check("contract catches method-vs-non-method override mismatch",
+              any("_wheel_sign" in line and "non-method" in line for line in probs), True)
 
 
 def selftest_config():
@@ -811,6 +835,7 @@ def first_run(env, root, app):
     from ui import widgets
     from version import __version__
     check("FirstRun shows without a film", app.first_frame.winfo_ismapped(), 1)
+    check("built-in player starts muted before any sync", app.embedded.muted, True)
     from ui import theme
     # its full size, or as much as the screen allows: a minimum past the
     # screen's maximum (CI's macOS runner, at 1024x768) left the window at
@@ -1089,13 +1114,19 @@ def settings(env, root, app):
     picture = radios.get("The stream's picture")
     check("Settings has the picture Radio", picture is not None)
     if picture is not None:
-        saves = len(env.saves) if hasattr(env, "saves") else None
+        from ui import theme as _st
+        check("the picture Radio wraps inside Settings",
+              picture.winfo_reqwidth() <= _st.px(d.width - 2 * d.PAD_X), True)
         picture.invoke()
         pump(root, 0.1)
         check("the picture Radio reaches the engine", app.ctl.line_up, "picture")
+        check("the picture Radio is saved",
+              json.loads(env.config.read_text()).get("line_up"), "picture")
         radios["The stream's sound"].invoke()
         pump(root, 0.1)
         check("and the sound Radio back", app.ctl.line_up, "sound")
+        check("and sound is saved back",
+              json.loads(env.config.read_text()).get("line_up"), "sound")
     check_in("Settings device", "Speakers (", shown)
     check("Settings interval field shows the interval", d.interval_field.get(), "30")
     check("dialogs carry no app keys", str(app.root) in d.win.bindtags(), False)
@@ -1120,6 +1151,13 @@ def settings(env, root, app):
         check("player_var reset", app.player_var.get(), "embedded")
         check("the Radio redraws on Built-in player", (radio_is_on(builtin), radio_is_on(vlc)),
               (True, False))
+
+    # bad hints: nan, inf, negative and negative components are rejected
+    for bad_hint in ("nan", "inf", "-inf", "-10", "1:-30"):
+        d.hint_field.set(bad_hint)
+        check(f"Settings rejects bad hint {bad_hint!r}", d._check_hint(True), None)
+    d.hint_field.set("")
+    check("Settings accepts blank hint", d._check_hint(True), "")
 
     # a bad interval: the message shows and the dialog stays
     d.interval_field.set("abc")
@@ -1758,6 +1796,174 @@ def titles(env, root, app):
     check("every window's title starts with StreamSync", bad, {})
 
 
+def regressions(env, root, app):
+    """Stage 4b regression checks across shell, video, dialogs and update."""
+    import session as engine
+    from players import VLCError
+    from ui import theme
+
+    # 1. U5: _toggle_pause from stopped/unplayed re-applies mute_var
+    p = app.embedded
+    saved_t, saved_playing = p.t, p.playing
+    p.t, p.playing, p.muted = None, False, None
+    app.mute_var.set(True)
+    app._toggle_pause()
+    check("U5: _toggle_pause from stopped re-applies mute", p.muted, True)
+    p.t, p.playing = saved_t, saved_playing
+
+    # 2. U7: hiding fullscreen video_win exits fullscreen, hides OSD, resets cursor
+    app.fullscreen = True
+    app._flash_osd("Volume 80%", ms=10000)
+    app._set_film_cursor("none")
+    app._hide_video_window()
+    pump(root, 0.1)
+    check("U7: hiding fullscreen video_win clears fullscreen", app.fullscreen, False)
+    check("U7: video_win is withdrawn", app.video_win.state(), "withdrawn")
+    check("U7: cursor reset", app.video_win.cget("cursor"), "")
+    check("U7: OSD hidden or destroyed",
+          app._osd_win is None or app._osd_win.state() == "withdrawn", True)
+
+    # 3. U8: hosting_failed seq guard & _apply_devices fallback resets ctl.audio_device
+    app._hosting_seq += 1
+    stale_seq = app._hosting_seq
+    app._hosting_seq += 1
+    app._hosting_params = {"title": "NewParty"}
+    app._set_status("Opening new tunnel...")
+    app._on_hosting_failed("stale network error", False, stale_seq)
+    check("U8: stale hosting_failed keeps _hosting_params",
+          app._hosting_params, {"title": "NewParty"})
+    check("U8: stale hosting_failed keeps status",
+          app.status_lbl.cget("text"), "Opening new tunnel...")
+    app._hosting_params = None
+
+    saved_dev, saved_ctl_dev = app.device_var.get(), app.ctl.audio_device
+    app.device_var.set("")
+    app.ctl.audio_device = "Disconnected USB Headset"
+    app._apply_devices(["(default) Speakers", "Speakers"])
+    check("U8: missing saved audio_device falls back and resets ctl.audio_device",
+          (app.device_var.get(), app.ctl.audio_device), ("(default) Speakers", ""))
+    app.device_var.set(saved_dev)
+    app.ctl.audio_device = saved_ctl_dev
+
+    # 4. U9: _on_close ignored while _update_installing is True
+    app._update_installing = True
+    app._on_close()
+    check("U9: _on_close ignored while _update_installing",
+          (app._closing, app._exit_hard), (False, False))
+    app._update_installing = False
+
+    # 5. WatchPartyDialog: src_var trace removed on close; empty code & bare URL rejected
+    app._open_watch_party()
+    pump(root, 0.2)
+    d = app._party
+    check("WatchPartyDialog registers src_var trace",
+          d._src_trace is not None and any(cb == d._src_trace for _, cb in d.src_var.trace_info()),
+          True)
+    joined = []
+    real_join = app.ctl.join
+    app.ctl.join = lambda *a, **k: joined.append(a)
+    try:
+        d.join_code.set("")
+        d._join()
+        check("empty session code refused",
+              (joined, d.join_err.cget("text"),
+               d.join_code.entry.cget("highlightbackground")),
+              ([], "Enter the host's session code.", theme.ERROR))
+        d.join_code.set("wss://bare-relay.trycloudflare.com")
+        d._join()
+        check("bare URL extracts relay and clears join_code instead of uppercasing URL",
+              (joined, d.relay_var.get(), d.join_code.get(), d.join_err.cget("text")),
+              ([], "wss://bare-relay.trycloudflare.com", "", "Enter the host's session code."))
+    finally:
+        app.ctl.join = real_join
+    src_var = d.src_var
+    d.close()
+    pump(root, 0.1)
+    check("WatchPartyDialog close removes src_var trace", src_var.trace_info(), [])
+
+    # 6. _session_changed refreshes offset_lbl for live ViewerSession and restores ctl.offset
+    saved_offset = app.ctl.offset
+    app.ctl.offset = 0.5
+    fake_viewer = engine.ViewerSession.__new__(engine.ViewerSession)
+    fake_viewer.stop_flag = threading.Event()
+    fake_viewer.offset = -0.25
+    app.ctl.session = fake_viewer
+    app._session_changed()
+    check("_session_changed shows ViewerSession offset", app.offset_lbl.cget("text"), "-0.25 s")
+    fake_viewer.stop_flag.set()
+    app._session_changed()
+    check("_session_changed restores ctl.offset after party", app.offset_lbl.cget("text"),
+          "+0.50 s")
+    app.ctl.session = None
+    app.ctl.offset = saved_offset
+    app._show_offset(saved_offset)
+
+    # 7. _apply_player_choice resets player_var on use_embedded() VLCError
+    fake_ext = SimpleNamespace(fullscreen_toggle=lambda: None, set_mute=lambda m: None,
+                               time=lambda: None, length=lambda: None, is_playing=lambda: False)
+    real_use_emb = app.ctl.use_embedded
+    app.ctl.external = fake_ext
+    app.ctl.player = fake_ext
+    app.player_var.set("embedded")
+
+    def fail_emb():
+        app.ctl.player = app.embedded
+        raise VLCError("broken film (test)")
+
+    app.ctl.use_embedded = fail_emb
+    try:
+        app._apply_player_choice()
+        check("failed use_embedded resets player_var and keeps external player",
+              (app.player_var.get(), app.player is fake_ext), ("external", True))
+    finally:
+        app.ctl.use_embedded = real_use_emb
+        app.ctl.player = app.embedded
+        app.ctl.external = None
+        app.player_var.set("embedded")
+
+    # 8. _choose_file guarded when busy or in watch party
+    app.ctl._busy = True
+    try:
+        app._choose_file()
+        check("_choose_file refuses while syncing",
+              "sync" in app.status_lbl.cget("text").lower(), True)
+    finally:
+        app.ctl._busy = False
+
+    # 9. _seek_to_frac checks _can_seek and clamps to n - 1
+    seeks_before = len(p.seeks)
+    app._pos = (None, 100.0)
+    app._seek_to_frac(0.5)
+    check("_seek_to_frac ignores stopped player", len(p.seeks), seeks_before)
+    app._pos = (10.0, 100.0)
+    app._seek_to_frac(1.0)
+    check("_seek_to_frac clamps frac=1.0 to n - 1", p.seeks[-1], 99.0)
+    p.seeks.pop()
+
+    # 10. _startup_update_check skips when disabled / running / already checked
+    checks = []
+    real_check = app._check_updates
+    app._check_updates = lambda quiet=True: checks.append(quiet)
+    try:
+        app.check_updates_var.set(False)
+        app._update_checked = False
+        app._update_offer = None
+        app._startup_update_check()
+        app.check_updates_var.set(True)
+        app._update_checked = True
+        app._startup_update_check()
+        app._update_checked = False
+        app._update_running = True
+        app._startup_update_check()
+        check("startup update timer skips when disabled/checked/running", checks, [])
+        app._update_running = False
+        app._startup_update_check()
+        check("startup update timer runs when enabled and unchecked", checks, [True])
+    finally:
+        app._check_updates = real_check
+        app.check_updates_var.set(False)
+
+
 def poll_and_close(env, root, app):
     """item 14."""
     from ui import shell
@@ -1849,6 +2055,7 @@ def with_display(env):
         phase("the fullscreen bar", bar_shot, env, root, app)
         phase("config written", config_written, env, root, app)
         phase("window titles", titles, env, root, app)
+        phase("Stage 4b regressions", regressions, env, root, app)
         check("the stream swap stand-in saw the pause", env.swaps[:1], [True])
     finally:
         if not app._closing:

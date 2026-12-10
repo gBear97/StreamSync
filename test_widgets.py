@@ -347,6 +347,44 @@ def variable_controls(root, top):
     pump(root)
     check("a long label is cut to fit", texts(long)[0].endswith("…"), True)
 
+    # Select with empty-string "" value (Settings Automatic): checkmark matches index 0
+    auto_var = tk.StringVar(top, value="")
+    auto_picked = []
+    auto_sel = widgets.Select(top, auto_var, values=("", "Chrome", "Firefox"),
+                              label_for=lambda v: "Automatic" if v == "" else v,
+                              command=lambda: auto_picked.append(auto_var.get()))
+    auto_sel.pack()
+    pump(root)
+    real_popup = tk.Menu.tk_popup
+    tk.Menu.tk_popup = lambda self, x, y, entry="": None
+    try:
+        auto_sel._popup()
+        check("Select empty-string checkmark selects index 0", auto_sel._menu_idx.get(), 0)
+        check("Select menu entry 0 value is int 0, not label",
+              auto_sel._menu.entrycget(0, "value"), 0)
+        auto_sel._menu.invoke(0)
+        pump(root)
+        check("Select invoking empty-string keeps var empty",
+              (auto_var.get(), auto_picked), ("", [""]))
+        auto_var.set("Firefox")
+        auto_sel._popup()
+        check("Select updates menu index to 2", auto_sel._menu_idx.get(), 2)
+    finally:
+        tk.Menu.tk_popup = real_popup
+
+    # Check / Radio with wrap wraps long sub-label and grows vertically
+    long_sub = ("Matches the stream's window side by side, even where a stream's "
+                "picture runs behind its sound.")
+    r_unwrap = widgets.Radio(top, "Unwrapped", tk.StringVar(top, value="a"), "a", sub=long_sub)
+    r_wrap = widgets.Radio(top, "Wrapped", tk.StringVar(top, value="a"), "a",
+                           sub=long_sub, wrap=280)
+    r_unwrap.pack(anchor="w")
+    r_wrap.pack(anchor="w")
+    pump(root)
+    check("Radio wrap constrains width", r_wrap.winfo_reqwidth() <= theme.px(280), True)
+    check("Radio wrap grows height for wrapped lines",
+          r_wrap.winfo_reqheight() > r_unwrap.winfo_reqheight(), True)
+
     # a destroyed widget's trace is gone
     v = tk.BooleanVar(top)
     sv = tk.StringVar(top)
@@ -527,6 +565,10 @@ def the_rest(root, top):
     pump(root)
     check("Kbd is at least 54 wide", k.winfo_reqwidth() >= 54, True)
     check("Kbd shows its key", texts(k), ["Space"])
+    # Release without prior press (dragging off another control) must not fire
+    it.event_generate("<ButtonRelease-1>", x=10, y=10, button=1)
+    pump(root)
+    check("IconTile ignores release without matching press", tile, [])
     click(it)
     check("IconTile defers its command", tile, [])
     pump(root)
@@ -554,6 +596,10 @@ def the_rest(root, top):
     for name in icons.NAMES:
         items = icons.draw(it, name, 0, 0, 24, theme.TEXT)
         check(f"icon {name} draws", len(items) > 0, True)
+        if name == "stop":
+            check("stop icon is fill-only (no outline)",
+                  (it.itemcget(items[0], "outline"), float(it.itemcget(items[0], "width"))),
+                  ("", 0.0))
         for i in items:
             it.delete(i)
     try:
@@ -697,12 +743,18 @@ def screenshot(root, top, folder):
     try:
         if sys.platform == "darwin":
             path = os.path.join(folder, "widgets-gallery-mac.png")
-            x, y = top.winfo_rootx(), top.winfo_rooty()
-            w, h = top.winfo_width(), top.winfo_height()
-            r = subprocess.run(["screencapture", "-x", "-R", f"{x},{y},{w},{h}", path],
-                               capture_output=True, timeout=20)
-            if r.returncode or not os.path.exists(path):
-                raise OSError(r.stderr.decode(errors="replace").strip() or "no file")
+            import test_ui
+            try:
+                test_ui._grab_mac(top, path)
+            except Exception as e:
+                if not test_ui._mac_may_capture():
+                    raise OSError(f"{e}; and no Screen Recording permission")
+                x, y = top.winfo_rootx(), top.winfo_rooty()
+                w, h = top.winfo_width(), top.winfo_height()
+                r = subprocess.run(["screencapture", "-x", "-R", f"{x},{y},{w},{h}", path],
+                                   capture_output=True, timeout=20)
+                if r.returncode or not os.path.exists(path):
+                    raise OSError(r.stderr.decode(errors="replace").strip() or "no file")
         elif sys.platform == "win32":
             path = os.path.join(folder, "widgets-gallery-win.png")
             _win_capture(int(top.frame(), 16), path)

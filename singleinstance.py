@@ -32,6 +32,11 @@ LOCK_PATH = os.path.join(os.path.expanduser("~"), f".{NAME.lower()}.lock")
 # Windows: how long a second launch looks for the running one's window,
 # or waits for it to finish quitting, before saying it can't be found
 WAIT = 5.0
+# POSIX: how long a second launch retries flock while a previous instance
+# may be shutting down (e.g. controller.close() waiting on watch-party
+# goodbyes) or mid-PID-write before handing off and exiting
+POSIX_WAIT = 2.5
+POSIX_POLL = 0.05
 # the running instance's windows a second launch may bring forward: the
 # main window, or the dependency gate's while it is still up
 TITLES = ("StreamSync", "StreamSync - first-run check")
@@ -57,17 +62,33 @@ def claim():
 
 
 def _write_pid(fd):
-    os.ftruncate(fd, 0)
+    data = f"{os.getpid()}\n".encode("ascii")
     os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, f"{os.getpid()}\n".encode())
+    os.write(fd, data)
+    os.ftruncate(fd, len(data))
 
 
 def _read_pid():
     try:
         with open(LOCK_PATH, encoding="ascii") as f:
-            return int(f.read().strip() or 0) or None
+            return int(f.readline().strip() or 0) or None
     except (OSError, ValueError):
         return None
+
+
+def _pid_alive(pid):
+    """True if POSIX process `pid` exists (and is not this process)."""
+    if not pid or pid <= 0 or pid == os.getpid():
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 # --- POSIX ---------------------------------------------------------------
@@ -76,21 +97,33 @@ def _claim_posix():
     global _held
     import fcntl
     fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        pid = _read_pid()
+    deadline = time.monotonic() + POSIX_WAIT
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                _write_pid(fd)
+            except OSError as e:
+                _log(f"could not write single-instance lock file {LOCK_PATH}: {e}")
+            _held = fd
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(POSIX_POLL)
+        except OSError:
+            os.close(fd)             # a filesystem without locks: no guard
+            return True
+    os.close(fd)
+    pid = _read_pid()
+    if _pid_alive(pid):
         _log(f"StreamSync is already running (pid {pid}): bringing it "
              "forward instead of starting another")
         _bring_forward_posix(pid)
-        return False
-    except OSError:
-        os.close(fd)             # a filesystem without locks: no guard
-        return True
-    _write_pid(fd)
-    _held = fd
-    return True
+    else:
+        _log(f"StreamSync is already running (pid {pid}): lock is held, "
+             "not starting another")
+    return False
 
 
 def _bring_forward_posix(pid):
@@ -139,7 +172,7 @@ def _claim_windows():
         return True
     deadline = time.monotonic() + WAIT
     while True:
-        hwnd = _running_window(_read_pid())
+        hwnd = _running_window(_read_pid(), allow_fallback=False)
         if hwnd:
             _log(f"StreamSync is already running: bringing its window "
                  f"{hwnd:#x} forward instead of starting another")
@@ -152,6 +185,13 @@ def _claim_windows():
             _note_pid()
             return True
         if time.monotonic() > deadline:
+            hwnd = _running_window(_read_pid(), allow_fallback=True)
+            if hwnd:
+                _log(f"StreamSync is already running (lock PID stale): bringing "
+                     f"its window {hwnd:#x} forward instead of starting another")
+                _bring_forward_windows(hwnd)
+                k32.CloseHandle(h)
+                return False
             k32.CloseHandle(h)
             _log("StreamSync is already running, but no window of it came up")
             _tell("StreamSync is already running, but its window did not come "
@@ -170,22 +210,28 @@ def _note_pid():
             _write_pid(fd)
         finally:
             os.close(fd)
-    except OSError:
-        pass
+    except OSError as e:
+        _log(f"could not write single-instance lock file {LOCK_PATH}: {e}")
 
 
-def _running_window(pid):
+def _running_window(pid, allow_fallback=True):
     """The running instance's main window (or its dependency gate): a Tk
-    toplevel with one of TITLES, of process `pid` - or, with no process
-    id to go by, of any process but this one."""
+    toplevel with one of TITLES, of process `pid` - or, when `allow_fallback`
+    is True and `pid` is missing or matches nothing (e.g. stale lock file
+    after a `_note_pid()` failure), of any process but this one."""
     import windowctl
     mine = os.getpid()
+    fallback = None
     for hwnd, title in windowctl.list_windows():
         if title in TITLES and windowctl.window_class(hwnd) == "TkTopLevel":
             owner = windowctl.window_pid(hwnd)
-            if owner != mine and (pid is None or owner == pid):
+            if owner == mine:
+                continue
+            if pid is None or owner == pid:
                 return hwnd
-    return None
+            if fallback is None:
+                fallback = hwnd
+    return fallback if allow_fallback else None
 
 
 def _bring_forward_windows(hwnd):
