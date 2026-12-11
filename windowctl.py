@@ -303,13 +303,16 @@ def is_cloaked(hwnd):
     return hr == 0 and bool(cloaked.value)
 
 
-def list_windows():
-    """[(hwnd, title)] for visible, non-cloaked, titled top-level windows."""
+def all_windows():
+    """[(hwnd, title)] for visible, titled top-level windows, front to
+    back - the ones DWM is hiding too. A window on another virtual desktop
+    is one of those, and still a window: the running copy's, VLC's, the
+    stream's."""
     out = []
 
     @WNDENUMPROC
     def cb(hwnd, _lparam):
-        if hwnd and _IsWindowVisible(hwnd) and not is_cloaked(hwnd):
+        if hwnd and _IsWindowVisible(hwnd):
             title = window_title(hwnd)
             if title:
                 out.append((int(hwnd), title))
@@ -317,6 +320,13 @@ def list_windows():
 
     _EnumWindows(cb, 0)
     return out
+
+
+def list_windows():
+    """all_windows() without the ones DWM is hiding: what is to be seen
+    on this desktop, without the store apps Windows keeps suspended - a
+    list to pick from."""
+    return [(hwnd, title) for hwnd, title in all_windows() if not is_cloaked(hwnd)]
 
 
 def window_title(hwnd):
@@ -432,7 +442,7 @@ def child_rect(hwnd, class_prefix):
 def find_by_pid(pid):
     """Best top-level window belonging to a process id."""
     best = None
-    for hwnd, title in list_windows():
+    for hwnd, title in all_windows():        # on whichever desktop it is
         if window_pid(hwnd) == pid:
             if "vlc" in title.lower():
                 return hwnd
@@ -464,11 +474,20 @@ def window_exe(hwnd):
 def find_stream_window(preferred_hwnd=None, title_hint=""):
     """The stream's browser window: the pinned pick if still alive and
     visible, else the saved title, else anything that looks like
-    Twitch/Kick, else the one browser window open."""
-    if (preferred_hwnd and is_valid(preferred_hwnd)
-            and is_visible(preferred_hwnd) and not is_cloaked(preferred_hwnd)):
+    Twitch/Kick, else the one browser window open - looked for among the
+    windows of this desktop first, and among those DWM is hiding (another
+    virtual desktop's) only when none of them is it."""
+    if preferred_hwnd and is_valid(preferred_hwnd) and is_visible(preferred_hwnd):
         return preferred_hwnd
-    wins = list_windows()
+    everything = all_windows()
+    here = [(hwnd, title) for hwnd, title in everything if not is_cloaked(hwnd)]
+    hwnd = _stream_among(here, title_hint)
+    if hwnd is None and len(here) != len(everything):
+        hwnd = _stream_among(everything, title_hint)
+    return hwnd
+
+
+def _stream_among(wins, title_hint):
     hint = (title_hint or "").strip().lower()
     if hint:
         for hwnd, title in wins:

@@ -200,7 +200,8 @@ def _load_windowctl_with_fake_win32():
         "IsWindow": lambda h: int(h in state["titles"] or h in state["rects"]),
         "BringWindowToTop": lambda h: 1,
         "SetForegroundWindow": lambda h: 1,
-        "GetWindowThreadProcessId": lambda h, pid_ptr: 0,
+        "GetWindowThreadProcessId": lambda h, pid_ptr: (
+            setattr(_ptr_obj(pid_ptr), "value", state.get("pids", {}).get(h, 0)), 0)[1],
         "GetClassNameW": lambda h, buf, n: 0,
     }
     kernel32_funcs = {
@@ -318,8 +319,13 @@ def run_mocked_unit_tests():
             h_hidden: "Hidden Helper",
         }
         assert wctl.list_windows() == [(h_ok, "Stream - Twitch")], wctl.list_windows()
+        # ...which all_windows() keeps: a window on another virtual desktop is cloaked too
+        assert wctl.all_windows() == [(h_ok, "Stream - Twitch"), (h_cloaked, "Settings")], \
+            wctl.all_windows()
+        st["pids"] = {h_cloaked: 4242}
+        assert wctl.find_by_pid(4242) == h_cloaked, "a window on another desktop was not found"
 
-        # 5. find_stream_window() requires preferred_hwnd to be valid AND visible (and uncloaked)
+        # 5. find_stream_window() requires preferred_hwnd to be valid AND visible
         stream_window_fallback(wctl)
     finally:
         _restore_fake_win32(saved)
@@ -332,11 +338,11 @@ def stream_window_fallback(windowctl):
     window if it is the only one - a VOD's tab is named after the VOD,
     not Twitch. Of several browser windows none is guessed at. A saved
     title and a pinned window that is still alive and visible come before all that."""
-    saved = (windowctl.list_windows, windowctl.window_exe,
+    saved = (windowctl.all_windows, windowctl.window_exe,
              windowctl.is_valid, windowctl.is_visible, windowctl.is_cloaked)
 
     def desktop(*wins):              # (hwnd, title, program)
-        windowctl.list_windows = lambda: [(h, t) for h, t, _exe in wins]
+        windowctl.all_windows = lambda: [(h, t) for h, t, _exe in wins]
         exes = {h: exe for h, _t, exe in wins}
         windowctl.window_exe = lambda h: exes.get(h, "")
 
@@ -345,7 +351,7 @@ def stream_window_fallback(windowctl):
               (14, "notes.txt - Notepad", "notepad.exe")]
     windowctl.is_valid = lambda h: h in (99, 98, 97)
     windowctl.is_visible = lambda h: h in (99, 97)
-    windowctl.is_cloaked = lambda h: h == 97
+    windowctl.is_cloaked = lambda h: h in (97, 31, 32)    # 31, 32: on another virtual desktop
     try:
         desktop(vod, *others)
         assert windowctl.find_stream_window() == 11, "the lone browser wasn't picked"
@@ -361,18 +367,31 @@ def stream_window_fallback(windowctl):
         desktop(vod, *others)
         assert windowctl.find_stream_window(None, "Notes.txt") == 14, "saved title lost"
         assert windowctl.find_stream_window(99, "Notes.txt") == 99, "pinned pick lost"
-        # Valid-but-hidden (98) and valid-but-cloaked (97) must fall through
+        # Valid-but-hidden (98) must fall through; a pick on another virtual desktop
+        # (97, cloaked) is still the pick
         assert windowctl.find_stream_window(98, "Notes.txt") == 14, \
             "hidden preferred_hwnd was returned"
-        assert windowctl.find_stream_window(97, "Notes.txt") == 14, \
-            "cloaked preferred_hwnd was returned"
+        assert windowctl.find_stream_window(97, "Notes.txt") == 97, \
+            "a pinned window on another desktop was let go of"
         desktop(*others)
         assert windowctl.find_stream_window() is None, "picked a window with no browser"
+        # Another virtual desktop's windows: this desktop's come first...
+        elsewhere = (31, "other - Twitch - Google Chrome", "chrome.exe")
+        desktop(elsewhere, vod, *others)
+        assert windowctl.find_stream_window() == 11, \
+            "a browser on another desktop stopped the lone browser here being picked"
+        desktop(elsewhere, (24, "streamer - Twitch \u2014 Mozilla Firefox", "firefox.exe"), *others)
+        assert windowctl.find_stream_window() == 24, "another desktop's Twitch came first"
+        # ...and theirs are found when this desktop has nothing: not "no stream window"
+        desktop(elsewhere, *others)
+        assert windowctl.find_stream_window() == 31, "the stream on another desktop was not found"
+        desktop((32, "Day 3 of the marathon - Google Chrome", "chrome.exe"), *others)
+        assert windowctl.find_stream_window(None, "day 3") == 32, "a saved title there was not found"
         print("Automatic: Twitch/Kick title, else the one browser window; "
               "two browsers or two of one browser's windows: no guess; "
-              "hidden/cloaked preferred_hwnd skipped")
+              "hidden preferred_hwnd skipped; this desktop first, another desktop's after")
     finally:
-        (windowctl.list_windows, windowctl.window_exe,
+        (windowctl.all_windows, windowctl.window_exe,
          windowctl.is_valid, windowctl.is_visible, windowctl.is_cloaked) = saved
 
 

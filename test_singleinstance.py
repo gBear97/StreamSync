@@ -238,7 +238,10 @@ def test_windows_stale_pid_fallback_and_note_pid_logging():
         (0x104, "StreamSync", "TkTopLevel", other_a),    # valid running instance A
         (0x105, "StreamSync - first-run check", "TkTopLevel", other_b),  # instance B
     ]
-    fake_wctl.list_windows = lambda: [(h, t) for h, t, _c, _p in windows]
+    # all_windows, not list_windows: the running copy may be on another virtual
+    # desktop, where DWM hides it and list_windows leaves it out
+    fake_wctl.all_windows = lambda: [(h, t) for h, t, _c, _p in windows]
+    fake_wctl.list_windows = lambda: []
     fake_wctl.window_class = lambda h: {w[0]: w[2] for w in windows}[h]
     fake_wctl.window_pid = lambda h: {w[0]: w[3] for w in windows}[h]
 

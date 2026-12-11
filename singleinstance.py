@@ -222,7 +222,11 @@ def _running_window(pid, allow_fallback=True):
     import windowctl
     mine = os.getpid()
     fallback = None
-    for hwnd, title in windowctl.list_windows():
+    # all_windows: on another virtual desktop the running copy's window is
+    # hidden by DWM but there, and bringing it forward goes to it. Not seen,
+    # the second start waited out WAIT and then said to end StreamSync in
+    # Task Manager.
+    for hwnd, title in windowctl.all_windows():
         if title in TITLES and windowctl.window_class(hwnd) == "TkTopLevel":
             owner = windowctl.window_pid(hwnd)
             if owner == mine:
