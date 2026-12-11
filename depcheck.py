@@ -216,6 +216,17 @@ def vlc_dll_path():
     return None
 
 
+def _vlc_loads(dll):
+    """Whether this libvlc loads into this process: the very call
+    python-vlc makes for PYTHON_VLC_LIB_PATH."""
+    try:
+        import ctypes
+        ctypes.CDLL(dll)
+        return True
+    except OSError:
+        return False
+
+
 def configure_vlc_env(dll=None):
     """Export PYTHON_VLC_LIB_PATH and PYTHON_VLC_MODULE_PATH when VLC is
     found outside python-vlc's standard path and the env vars aren't set."""
@@ -247,6 +258,13 @@ def configure_vlc_env(dll=None):
                     ctypes.CDLL(core)
                 except OSError:
                     pass
+        # Only a library that loads is named: python-vlc ends the whole
+        # process (sys.exit) when the one it is pointed at does not, which
+        # nothing catches - the app would just not open, with no message.
+        # Left to look for VLC itself, it raises instead, and the app says
+        # what is wrong.
+        if not _vlc_loads(dll):
+            return False
         os.environ["PYTHON_VLC_LIB_PATH"] = dll
         changed = True
     if not os.environ.get("PYTHON_VLC_MODULE_PATH") and os.path.isdir(plugins):

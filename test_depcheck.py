@@ -203,7 +203,7 @@ def test_vlc_dll_path_windows():
 
 def test_configure_vlc_env():
     tmp = tempfile.mkdtemp(prefix="depcheck-env-")
-    saved_is_mac = depcheck.IS_MAC
+    saved_is_mac, saved_loads = depcheck.IS_MAC, depcheck._vlc_loads
     saved_env = {
         k: os.environ.get(k)
         for k in ("PYTHON_VLC_LIB_PATH", "PYTHON_VLC_MODULE_PATH")
@@ -211,6 +211,11 @@ def test_configure_vlc_env():
     try:
         for k in saved_env:
             os.environ.pop(k, None)
+
+        # the stand-in libraries below are empty files: the real check says so
+        assert depcheck._vlc_loads(os.path.join(tmp, "no-such-libvlc")) is False
+        loads = [True]
+        depcheck._vlc_loads = lambda dll: loads[0]
 
         depcheck.IS_MAC = True
         # Standard /Applications path -> does not export env vars
@@ -225,6 +230,14 @@ def test_configure_vlc_env():
         os.makedirs(os.path.dirname(custom_lib))
         os.makedirs(custom_plugins)
         open(custom_lib, "wb").close()
+
+        # ...but only a library that loads: python-vlc ends the process when the
+        # one it is pointed at does not, and the app would not open, with no message
+        loads[0] = False
+        assert depcheck.configure_vlc_env(custom_lib) is False
+        assert "PYTHON_VLC_LIB_PATH" not in os.environ
+        assert "PYTHON_VLC_MODULE_PATH" not in os.environ
+        loads[0] = True
 
         assert depcheck.configure_vlc_env(custom_lib) is True
         assert os.environ["PYTHON_VLC_LIB_PATH"] == custom_lib
@@ -245,18 +258,23 @@ def test_configure_vlc_env():
         win_plugins = os.path.join(tmp, "WinVLC", "plugins")
         os.makedirs(win_plugins)
         open(win_lib, "wb").close()
+        loads[0] = False
+        assert depcheck.configure_vlc_env(win_lib) is False
+        assert "PYTHON_VLC_LIB_PATH" not in os.environ
+        loads[0] = True
         assert depcheck.configure_vlc_env(win_lib) is True
         assert os.environ["PYTHON_VLC_LIB_PATH"] == win_lib
         assert os.environ["PYTHON_VLC_MODULE_PATH"] == win_plugins
     finally:
-        depcheck.IS_MAC = saved_is_mac
+        depcheck.IS_MAC, depcheck._vlc_loads = saved_is_mac, saved_loads
         for k, v in saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
         shutil.rmtree(tmp, ignore_errors=True)
-    print("configure_vlc_env: standard skip, non-standard export, no overwrite OK")
+    print("configure_vlc_env: standard skip, non-standard export, no overwrite, "
+          "a library that does not load is not named OK")
 
 
 def test_system_audio():
