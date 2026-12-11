@@ -44,7 +44,7 @@ python3 -c "import tkinter; print(tkinter.TkVersion)"
 ```
 git clone https://github.com/gBear97/StreamSync.git
 cd StreamSync
-python3 -m pip install -r requirements.txt
+python3 -m pip install -r requirements.txt -c constraints.txt
 sh mac/build_sstap.sh
 ```
 
@@ -132,11 +132,12 @@ The film plays in StreamSync's own film window. Try:
 
 The **Watch party** button hosts or joins watch-party sessions. To try
 it solo from a source checkout: run `python3 relay_server.py` in a
-second terminal, open a film, then **Watch party > Start hosting** with
-the relay server `ws://localhost:8765`. The Watch party window shows
-your session code once the relay answers. Cross-machine tests need the
-relay on a box both sides can reach - see
-[Relay server](README.md#relay-server).
+second terminal, open a film, open **Watch party**, untick **Free
+Cloudflare tunnel**, enter `ws://localhost:8765` as the relay server,
+and click **Start hosting**. The Watch party window shows your session
+code once the relay answers. Cross-machine tests can either leave **Free
+Cloudflare tunnel** ticked or run the relay on a host both sides can
+reach - see [Relay server](README.md#relay-server).
 
 ## 8. Build the app yourself (optional)
 

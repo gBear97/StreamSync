@@ -91,6 +91,7 @@ def verify(public_key, message, signature):
     by the holder of `public_key` (32 bytes). Anything malformed is
     simply not valid: this never raises on bad input."""
     if (not isinstance(public_key, (bytes, bytearray))
+            or not isinstance(message, (bytes, bytearray))
             or not isinstance(signature, (bytes, bytearray))
             or len(public_key) != 32 or len(signature) != 64):
         return False

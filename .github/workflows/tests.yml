@@ -14,6 +14,9 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -68,14 +71,15 @@ jobs:
       # a display or VLC. test_singleinstance holds locks of its own and
       # runs streamsync.py beside them; its --selftest tours the real app
       # where VLC is installed (Windows) and stops at the gate elsewhere.
-      # test_widgets and test_ui draw the real controls
-      # and screens: they skip where there is no display, and test_ui runs
-      # under a virtual one on Linux. (test_windowctl / test_macwindowctl /
-      # test_videomouse drive real windows and skip themselves off their
-      # platform: test_videomouse runs the film window's mouse controls,
-      # keys and bar on Windows and, with the Mac's bindings, on macOS,
-      # and skips on Linux. Its libvlc hit-test is Windows-only and also
-      # skips where VLC is not installed.)
+      # test_widgets, test_updateflow and test_ui draw real Tk controls
+      # and screens: ci/run_tests.sh runs all three under xvfb-run on
+      # headless Linux. (test_windowctl and test_videomouse drive real
+      # windows and skip themselves off their platform: test_videomouse
+      # runs the film window's mouse controls, keys and bar on Windows
+      # and macOS, and skips on Linux; its libvlc hit-test is Windows-only
+      # and skips where VLC is not installed. test_macapp_live.py is
+      # always manual; test_macwindowctl.py runs only when it supports
+      # non-live unit mode.)
       - name: Engine, session and UI tests
         shell: bash
         env:
@@ -83,21 +87,7 @@ jobs:
           # (test_widgets reads the older name of the same setting)
           STREAMSYNC_SHOTS: ${{ runner.temp }}/ui-shots
           STREAMSYNC_SCREENSHOTS: ${{ runner.temp }}/ui-shots
-        run: |
-          set -e
-          for t in test_audio_capture test_picture_timing test_players test_controller \
-                   test_audio_matcher test_fingerprint test_relay \
-                   test_relay_tls test_session test_follow test_tunnel test_updater test_netcerts \
-                   test_diagnostics test_singleinstance test_macswap \
-                   test_winswap test_windowctl test_videomouse \
-                   test_widgets test_updateflow test_ui; do
-            echo "=== $t"
-            if [ "$t" = test_ui ] && [ "$RUNNER_OS" = Linux ] && [ -z "$DISPLAY" ]; then
-              xvfb-run -a -s "-screen 0 1280x1024x24" python "$t.py"
-            else
-              python "$t.py"
-            fi
-          done
+        run: bash ci/run_tests.sh
 
       # Small PNGs kept for a week, failed runs included: a broken screen
       # is when they are wanted most.
@@ -141,6 +131,33 @@ jobs:
       - name: Build StreamSync.exe
         shell: pwsh
         run: ./build_exe.ps1
+
+      # Prove the frozen Windows bundle actually starts, tours its dialogs,
+      # and can verify HTTPS with its bundled CA roots (redirecting output
+      # because StreamSync.exe is built with --windowed).
+      - name: Smoke-test the built exe
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $exe = 'dist\StreamSync\StreamSync.exe'
+          $selfOut = Join-Path $env:RUNNER_TEMP 'selftest.out.txt'
+          $selfErr = Join-Path $env:RUNNER_TEMP 'selftest.err.txt'
+          $p = Start-Process $exe -ArgumentList '--selftest' `
+                 -RedirectStandardOutput $selfOut -RedirectStandardError $selfErr -Wait -PassThru
+          if (Test-Path $selfOut) { Get-Content $selfOut }
+          if (Test-Path $selfErr) { Get-Content $selfErr }
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $selfOut -Pattern 'SELFTEST OK' -Quiet)) {
+            throw "Built StreamSync.exe --selftest failed (exit $($p.ExitCode))."
+          }
+          $netOut = Join-Path $env:RUNNER_TEMP 'netcheck.out.txt'
+          $netErr = Join-Path $env:RUNNER_TEMP 'netcheck.err.txt'
+          $p = Start-Process $exe -ArgumentList '--netcheck' `
+                 -RedirectStandardOutput $netOut -RedirectStandardError $netErr -Wait -PassThru
+          if (Test-Path $netOut) { Get-Content $netOut }
+          if (Test-Path $netErr) { Get-Content $netErr }
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $netOut -Pattern 'NETCHECK OK' -Quiet)) {
+            throw "Built StreamSync.exe --netcheck failed (exit $($p.ExitCode))."
+          }
 
       # Pull requests prove the build works; only main publishes it. The
       # account's artifact storage is finite (it once filled up and failed

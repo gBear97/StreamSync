@@ -26,9 +26,12 @@ Stdlib only, so it stays importable from the dependency gate's context.
 """
 
 import hashlib
+import http.client
 import json
 import os
 import platform
+import plistlib
+import re
 import shutil
 import ssl
 import subprocess
@@ -37,6 +40,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -60,6 +64,9 @@ RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
 SUMS_ASSET = "SHA256SUMS"
 SIG_ASSET = "SHA256SUMS.sig"
 _UA = {"User-Agent": "StreamSync-updater", "Accept": "application/vnd.github+json"}
+MAX_META_BYTES = 1 * 1024 * 1024        # 1 MiB for release JSON, sums and sig
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024  # 512 MiB for installer / disk image
+_DEFAULT_URLOPEN = netcerts.urlopen
 
 
 class UpdateError(Exception):
@@ -69,16 +76,40 @@ class UpdateError(Exception):
 # ------------------------------------------------------------ pure helpers
 
 def parse_version(text):
-    """'v1.2.3' -> (1, 2, 3). Missing or junk components sort as 0."""
+    """'v1.2.3' -> sortable tuple. Prereleases ('-alpha', '-beta', '-rc')
+    sort before their final release, and '+build' metadata is ignored."""
+    raw = str(text).strip().lstrip("vV").split("+", 1)[0]
+    core, _, pre = raw.partition("-")
     parts = []
-    for chunk in str(text).strip().lstrip("vV").split(".")[:3]:
-        digits = "".join(c for c in chunk if c.isdigit())
-        parts.append(int(digits) if digits else 0)
-    return tuple(parts + [0] * (3 - len(parts)))
+    for chunk in core.split(".")[:3]:
+        m = re.match(r"(\d+)", chunk.strip())
+        parts.append(int(m.group(1)) if m else 0)
+    parts.extend([0] * (3 - len(parts)))
+    pre_parts = tuple(
+        (0, int(tok)) if tok.isdigit() else (1, tok.lower())
+        for tok in re.findall(r"\d+|[A-Za-z]+", pre)
+    )
+    return (*parts, 0 if pre_parts else 1, pre_parts)
 
 
 def is_newer(candidate, current=__version__):
     return parse_version(candidate) > parse_version(current)
+
+
+_ASSET_VER_PLAT = re.compile(
+    r"^StreamSync-([0-9]+(?:\.[0-9]+){1,2}(?:-[A-Za-z0-9.]+)?)"
+    r"-(?:arm64|x86_64|windows-x64)-"
+)
+_ASSET_VER_PLAIN = re.compile(r"^StreamSync-([0-9]+(?:\.[0-9]+){1,2})-")
+
+
+def asset_version(filename):
+    """The version embedded in a release asset name, or None."""
+    s = str(filename)
+    if not s or "/" in s or "\\" in s or os.path.basename(s) != s:
+        return None
+    m = _ASSET_VER_PLAT.match(s) or _ASSET_VER_PLAIN.match(s)
+    return m.group(1) if m else None
 
 
 def current_arch():
@@ -114,18 +145,21 @@ def expected_sha256(sums_text, filename):
     """Look up one file's digest in a sha256sum-style listing."""
     for line in sums_text.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and os.path.basename(parts[-1]) == filename:
+        if len(parts) >= 2 and os.path.basename(parts[-1].lstrip("*")) == filename:
             return parts[0].lower()
     return None
 
 
 def installed_app_path():
-    """Path of the .app we are running from, or None when run from source.
+    """Path of the .app we are running from, or None when run from source
+    or from a read-only macOS App Translocation mount.
 
     Running from a checkout must never self-replace: there is no bundle to
     swap, and a developer's working tree is not ours to overwrite.
     """
     exe = os.path.abspath(sys.executable)
+    if "/AppTranslocation/" in exe:
+        return None
     marker = ".app/Contents/MacOS/"
     i = exe.find(marker)
     return exe[:i + len(".app")] if i != -1 else None
@@ -159,15 +193,76 @@ def installed_exe_path(exe=None, frozen=None, localappdata=None):
 
 # ------------------------------------------------------------------ network
 
-def _get(url, timeout=30):
-    with netcerts.urlopen(
-            urllib.request.Request(url, headers=_UA), timeout=timeout) as r:
-        return r.read()
+def _check_url(url):
+    """Require an https:// URL for update metadata and downloads."""
+    parsed = urllib.parse.urlsplit(str(url or ""))
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise UpdateError(f"Refusing non-HTTPS update URL: {url!r}")
+    return url
+
+
+class _NoDowngradeRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse any redirect that leaves https://."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        _check_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(req, timeout=30):
+    """Open an HTTPS update request through netcerts without allowing
+    redirects to downgrade to plain HTTP."""
+    _check_url(req.full_url)
+    if netcerts.urlopen is not _DEFAULT_URLOPEN:
+        r = netcerts.urlopen(req, timeout=timeout)
+        final = getattr(r, "geturl", None)
+        if callable(final):
+            try:
+                _check_url(final())
+            except UpdateError:
+                if hasattr(r, "close"):
+                    r.close()
+                raise
+        return r
+
+    def open_https(ctx):
+        opener = urllib.request.build_opener(
+            _NoDowngradeRedirect(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        return opener.open(req, timeout=timeout)
+
+    return netcerts.verified(open_https)
+
+
+def _unlink_quiet(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _get(url, timeout=30, max_bytes=MAX_META_BYTES):
+    req = urllib.request.Request(_check_url(url), headers=_UA)
+    chunks = []
+    total = 0
+    with _open(req, timeout=timeout) as r:
+        while True:
+            chunk = r.read(min(64 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise UpdateError(
+                    f"Response exceeded the {max_bytes // (1024 * 1024)} MB limit.")
+            chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _why(e):
     """A reason a user can act on, for whatever stopped the request."""
-    reason = getattr(e, "reason", e)
+    reason = e.reason if isinstance(e, urllib.error.URLError) else e
     if isinstance(reason, ssl.SSLError):
         return ("Could not verify GitHub's certificate, so nothing was "
                 f"downloaded. Update from {RELEASES_PAGE} instead.\n\n{reason}")
@@ -182,6 +277,8 @@ def fetch_latest(timeout=15):
     """
     try:
         return json.loads(_get(LATEST_URL, timeout))
+    except UpdateError:
+        raise
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -214,6 +311,8 @@ def verified_sums(release, key=None):
     try:
         sums = _get(urls[SUMS_ASSET])
         sig = _get(urls[SIG_ASSET])
+    except UpdateError:
+        raise
     except Exception as e:
         raise UpdateError(_why(e)) from e
     if not sigcheck.verify(key or RELEASE_KEY, sums, sig):
@@ -224,38 +323,71 @@ def verified_sums(release, key=None):
     return sums.decode("utf-8", "replace")
 
 
-def download_verified(asset, release, dest_dir, progress=None):
+def download_verified(asset, release, dest_dir, progress=None,
+                      current=__version__, max_bytes=MAX_DOWNLOAD_BYTES):
     """Download the asset and check it against the release's signed
-    SHA256SUMS."""
+    SHA256SUMS, refusing downgrades or version mismatches."""
     name = asset["name"]
+    ver = asset_version(name)
+    if ver is None:
+        raise UpdateError(
+            f"Could not read a version from {name}, so this download cannot "
+            "be checked for a downgrade. Refusing to install it.")
+    tag = (release or {}).get("tag_name") or (release or {}).get("name") or ""
+    if tag and parse_version(ver) != parse_version(tag):
+        raise UpdateError(
+            f"That release is tagged {tag}, but its file is for version "
+            f"{ver}. Refusing to install it.")
+    if current is not None and not is_newer(ver, current):
+        raise UpdateError(
+            f"That download is version {ver}, which is not newer than "
+            f"StreamSync {current}. Refusing to downgrade.")
+
     want = expected_sha256(verified_sums(release), name)
     if want is None:
         raise UpdateError(
             f"That release publishes no {SUMS_ASSET} entry for {name}, so the "
             "download cannot be verified. Refusing to install it.")
 
+    url = _check_url(asset.get("browser_download_url"))
+    total = asset.get("size") or 0
+    if isinstance(total, (int, float)) and total > max_bytes:
+        raise UpdateError(
+            f"Refusing to download {name}: reported size exceeds "
+            f"{max_bytes // (1024 * 1024)} MB.")
+
     path = os.path.join(dest_dir, name)
     digest = hashlib.sha256()
-    total = asset.get("size") or 0
     done = 0
-    req = urllib.request.Request(asset["browser_download_url"], headers=_UA)
+    req = urllib.request.Request(url, headers=_UA)
     try:
-        with netcerts.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+        with _open(req, timeout=60) as r, open(path, "wb") as f:
             while True:
                 chunk = r.read(256 * 1024)
                 if not chunk:
                     break
+                done += len(chunk)
+                if done > max_bytes:
+                    raise UpdateError(
+                        f"Download of {name} exceeded the "
+                        f"{max_bytes // (1024 * 1024)} MB limit.")
                 f.write(chunk)
                 digest.update(chunk)
-                done += len(chunk)
                 if progress:
                     progress(done, total)
-    except OSError as e:
+    except UpdateError:
+        _unlink_quiet(path)
+        raise
+    except (OSError, http.client.HTTPException) as e:
+        _unlink_quiet(path)
         raise UpdateError(_why(e)) from e
+    except BaseException:
+        _unlink_quiet(path)
+        raise
 
     got = digest.hexdigest()
     if got != want:
-        os.remove(path)
+        _unlink_quiet(path)
         raise UpdateError(
             f"Checksum mismatch for {name} - expected {want[:12]}..., "
             f"got {got[:12]}.... The download was not installed.")
@@ -270,20 +402,31 @@ def download_verified(asset, release, dest_dir, progress=None):
 # so every way out of it - swapped, put back or failed - leaves nothing in
 # the temp folder, where each update left one before (sweep_downloads
 # clears those).
+# The app quits as soon as it has started this, but a close that hangs
+# lasts until the user ends the app by hand. That is waited for - ten
+# minutes, not thirty seconds: given up on, the update the user asked for
+# never happened and nothing said so. If the app is still there after
+# that, the staged copy goes too, so nothing half-done is left beside it.
+SWAP_TRIES = 3000            # x 0.2 s
 _SWAP = r"""#!/bin/sh
 rm -f -- "$0"
-PID="$1"; APP="$2"; NEW="$3"; OLD="$APP.old"
+PID="$1"; APP="$2"; NEW="$3"; TRIES="${4:-3000}"; OLD="$APP.old"
 i=0
-while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
+while kill -0 "$PID" 2>/dev/null && [ $i -lt "$TRIES" ]; do
     sleep 0.2
     i=$((i + 1))
 done
-rm -rf "$OLD"
-mv "$APP" "$OLD" || exit 1
-if mv "$NEW" "$APP"; then
-    rm -rf "$OLD"
+if kill -0 "$PID" 2>/dev/null; then
+    rm -rf -- "$NEW"
+    exit 1
+fi
+rm -rf -- "$OLD" || exit 1
+[ ! -e "$OLD" ] || exit 1
+mv -- "$APP" "$OLD" || exit 1
+if mv -- "$NEW" "$APP"; then
+    rm -rf -- "$OLD"
 else
-    mv "$OLD" "$APP"
+    mv -- "$OLD" "$APP"
     exit 1
 fi
 open -a "$APP"
@@ -293,9 +436,11 @@ open -a "$APP"
 def signing_team(app_path):
     """The Team ID an .app is signed by, or None if it is unsigned."""
     try:
-        r = subprocess.run(["codesign", "-dv", "--verbose=4", app_path],
+        r = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", app_path],
                            capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
         return None
     # codesign writes its report to stderr.
     for line in (r.stderr or "").splitlines():
@@ -312,25 +457,36 @@ def verify_signature(app_path, team_id=TEAM_ID):
     that told macOS to stop checking, where this checks properly. The
     quarantine flag can stay on the bundle - a valid Developer ID
     signature satisfies Gatekeeper on its own.
+
+    Verified in a single /usr/bin/codesign call pinning Apple's trust
+    anchor, the Developer ID Application certificate OIDs, and our team
+    ID, so an ad-hoc or self-signed binary cannot spoof TeamIdentifier.
     """
+    req = (
+        'anchor apple generic and '
+        'certificate 1[field.1.2.840.113635.100.6.2.6] and '
+        'certificate leaf[field.1.2.840.113635.100.6.1.13] and '
+        f'certificate leaf[subject.OU] = "{team_id}"'
+    )
     try:
         r = subprocess.run(
-            ["codesign", "--verify", "--strict", "--deep", "--verbose=2",
-             app_path],
+            ["/usr/bin/codesign", "--verify", "--strict", "--deep",
+             "--verbose=2", f"-R={req}", app_path],
             capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.SubprocessError) as e:
         raise UpdateError(f"Could not run codesign: {e}") from e
     if r.returncode != 0:
         detail = (r.stderr or r.stdout or "").strip().splitlines()
+        if detail and "failed to satisfy" in "\n".join(detail).lower():
+            team = signing_team(app_path)
+            if team != team_id:
+                raise UpdateError(
+                    f"The downloaded app is signed by {team or 'nobody'}, not "
+                    f"by our Developer ID ({team_id}). Refusing to install it.")
         raise UpdateError(
-            "The downloaded app's signature is not intact, so it was not "
-            "installed." + (f"\n\n{detail[-1]}" if detail else ""))
-
-    team = signing_team(app_path)
-    if team != team_id:
-        raise UpdateError(
-            f"The downloaded app is signed by {team or 'nobody'}, not by "
-            f"{team_id}. Refusing to install it.")
+            "The downloaded app's signature is not a valid Developer ID "
+            f"signature from {team_id}, so it was not installed."
+            + (f"\n\n{detail[-1]}" if detail else ""))
     return True
 
 
@@ -354,18 +510,18 @@ def _attach(dmg_path, mount):
     that cannot update cannot be updated out of it.
     """
     try:
-        subprocess.run(["hdiutil", "attach", dmg_path, "-mountpoint", mount,
-                        "-nobrowse", "-readonly"],
-                       check=True, capture_output=True, text=True)
+        subprocess.run(["/usr/bin/hdiutil", "attach", dmg_path, "-mountpoint",
+                        mount, "-nobrowse", "-readonly"],
+                       check=True, capture_output=True, text=True, timeout=120)
         return
-    except (OSError, subprocess.CalledProcessError) as e:
+    except (OSError, subprocess.SubprocessError) as e:
         first = e
     try:
-        subprocess.run(["diskutil", "image", "attach", "--readOnly",
+        subprocess.run(["/usr/sbin/diskutil", "image", "attach", "--readOnly",
                         "--mountOptions", "nobrowse", "--mountPoint", mount,
                         dmg_path],
-                       check=True, capture_output=True, text=True)
-    except (OSError, subprocess.CalledProcessError) as e:
+                       check=True, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as e:
         # hdiutil's reason, unless hdiutil is not there at all
         why = _tool_said(e if isinstance(first, OSError) else first)
         raise UpdateError(
@@ -375,12 +531,13 @@ def _attach(dmg_path, mount):
 def _detach(mount):
     """Unmount the disk image, by whichever tool still works, and remove
     the mount folder - only once it is empty, so never a mounted one."""
-    for cmd in (["hdiutil", "detach", mount], ["diskutil", "eject", mount]):
+    for cmd in (["/usr/bin/hdiutil", "detach", mount],
+                ["/usr/sbin/diskutil", "eject", mount]):
         try:
             if subprocess.run(cmd, capture_output=True,
-                              text=True).returncode == 0:
+                              text=True, timeout=60).returncode == 0:
                 break
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
     try:
         os.rmdir(mount)
@@ -388,7 +545,7 @@ def _detach(mount):
         pass
 
 
-def stage(dmg_path, app_path, log=print):
+def stage(dmg_path, app_path, log=print, expected_version=None):
     """Copy the new bundle out of the disk image, beside the installed one.
 
     Nothing here touches the running app: on any failure the installed
@@ -406,15 +563,21 @@ def stage(dmg_path, app_path, log=print):
         src = os.path.join(mount, "StreamSync.app")
         if not os.path.isdir(src):
             raise UpdateError("The disk image does not contain StreamSync.app.")
-        subprocess.run(["rm", "-rf", staged], check=False)
+        shutil.rmtree(staged, ignore_errors=True)
         log("Copying the new version into place...")
-        subprocess.run(["ditto", src, staged], check=True,
-                       capture_output=True, text=True)
+        try:
+            subprocess.run(["/usr/bin/ditto", src, staged], check=True,
+                           capture_output=True, text=True, timeout=300)
+        except (OSError, subprocess.SubprocessError) as e:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError(
+                f"Could not copy the new version into place.\n\n{_tool_said(e)}"
+            ) from e
     finally:
         _detach(mount)
 
     if not os.path.isdir(staged):
-        subprocess.run(["rm", "-rf", staged], check=False)
+        shutil.rmtree(staged, ignore_errors=True)
         raise UpdateError("The new version could not be copied out.")
 
     log("Checking the signature...")
@@ -422,18 +585,41 @@ def stage(dmg_path, app_path, log=print):
         verify_signature(staged)
     except UpdateError:
         # Never leave an unverified bundle sitting next to the real one.
-        subprocess.run(["rm", "-rf", staged], check=False)
+        shutil.rmtree(staged, ignore_errors=True)
         raise
+
+    if expected_version is None:
+        expected_version = asset_version(os.path.basename(str(dmg_path)))
+    if expected_version is not None:
+        plist_path = os.path.join(staged, "Contents", "Info.plist")
+        try:
+            with open(plist_path, "rb") as f:
+                info = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError) as e:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError(
+                f"Could not read the new app's Info.plist: {e}") from e
+        if not isinstance(info, dict):
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError(
+                "The new app's Info.plist is malformed (expected a dictionary).")
+        bundle_ver = info.get("CFBundleShortVersionString")
+        if (not isinstance(bundle_ver, str) or not bundle_ver
+                or parse_version(bundle_ver) != parse_version(expected_version)):
+            shutil.rmtree(staged, ignore_errors=True)
+            raise UpdateError(
+                f"The downloaded app reports version {bundle_ver or 'unknown'}, "
+                f"expected {expected_version}. Refusing to install it.")
     return staged
 
 
-def swap_and_relaunch(app_path, staged):
+def swap_and_relaunch(app_path, staged, tries=SWAP_TRIES):
     """Hand the swap to a detached helper and tell the caller to quit."""
     fd, script = tempfile.mkstemp(prefix="streamsync-swap-", suffix=".sh")
     with os.fdopen(fd, "w") as f:
         f.write(_SWAP)
     os.chmod(script, 0o755)
-    subprocess.Popen(["/bin/sh", script, str(os.getpid()), app_path, staged],
+    subprocess.Popen(["/bin/sh", script, str(os.getpid()), app_path, staged, str(int(tries))],
                      start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

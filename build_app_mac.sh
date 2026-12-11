@@ -63,7 +63,8 @@ PLIST=dist/StreamSync.app/Contents/Info.plist
 # "This Mac's sound" is recorded by sstap, a small Swift helper
 # (mac/sstap.swift), built for the same floor as everything else here and
 # put beside StreamSync's own executable, where audio_capture finds it.
-MIN_MACOS="$MIN_MACOS" sh mac/build_sstap.sh dist/StreamSync.app/Contents/MacOS/sstap
+ARCH=$("$PY" -c 'import platform; print(platform.machine())')
+MIN_MACOS="$MIN_MACOS" ARCH="$ARCH" sh mac/build_sstap.sh dist/StreamSync.app/Contents/MacOS/sstap
 
 # PyInstaller's CLI cannot set these, so stamp them in afterwards.
 #

@@ -34,21 +34,28 @@ def _report(details):
     """Surface a startup crash: a --windowed build has no console to print to."""
     diagnostics.log_block("STARTUP FAILURE:", details)
     try:
-        with open(ERROR_LOG, "w") as f:
+        with open(ERROR_LOG, "w", encoding="utf-8", errors="replace") as f:
             f.write(details)
         where = ERROR_LOG
     except OSError:
         where = None
-    sys.stderr.write(details)
+    if sys.stderr is not None:
+        try:
+            sys.stderr.write(details)
+        except OSError:
+            pass
+    if "--selftest" in sys.argv:
+        return
     try:
         import tkinter
         from tkinter import messagebox
+        lines = details.strip().splitlines()
+        summary = lines[-1] if lines else "An unexpected error occurred."
         root = tkinter.Tk()
         root.withdraw()
         messagebox.showerror(
             "StreamSync failed to start",
-            details.strip().splitlines()[-1] +
-            (f"\n\nFull details: {where}" if where else ""))
+            summary + (f"\n\nFull details: {where}" if where else ""))
         root.destroy()
     except Exception:
         pass  # no Tk, or Tk is itself the casualty - the log still has it
@@ -107,13 +114,13 @@ def main():
 
     try:
         ready = depcheck.ensure_ready()
+        if not ready:
+            return
+        from ui import shell
+        shell.main()
     except Exception:
         _report(traceback.format_exc())
         raise
-    if not ready:
-        return
-    from ui import shell
-    shell.main()
 
 
 def _unmet(checks):
