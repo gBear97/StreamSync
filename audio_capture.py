@@ -795,6 +795,7 @@ class AudioMonitor:
                         or time.monotonic() > deadline):
                     return False
                 self._cond.wait(0.25)
+                self._last_use = time.monotonic()   # waiting is using it, as in capture_span
             return True
 
     def _stamp(self, frame):
@@ -870,6 +871,11 @@ class AudioMonitor:
                         raise RuntimeError(
                             "No audio arrived from the capture device in time.")
                     self._cond.wait(min(left, 0.25))
+                    # Waiting for audio is using the device: without this a
+                    # capture that waits longer than idle_timeout had the
+                    # device closed under it for idleness, and after the one
+                    # restart it is allowed, failed as stopped.
+                    self._last_use = time.monotonic()
                 if not need_restart:
                     data = self._slice(lo, lo + need)
                     t0 = self._stamp(lo)

@@ -102,7 +102,7 @@ def main():
     assert all(e > -1.0 for e in vs_truth), vs_truth
     # ...and as tight as the deliveries allow: the monitor reads the clock
     # a moment after the device returns, so it may trail the bound slightly
-    assert all(-0.5 < e < 15.0 for e in vs_best), vs_best
+    assert all(-0.5 < e < 2.0 for e in vs_best), vs_best
 
     # 1b. A11: a stall right before `mark` (after block ending at end == mark)
     # must NOT let that pre-mark block pull _stamp(mark) into the pre-stall clock.
@@ -181,10 +181,10 @@ def main():
     dev = SlowStart(release, jitter=0.005)
     mon = monitor_for(dev)
     try:
-        threading.Timer(0.6, release.set).start()
+        threading.Timer(5.6, release.set).start()   # past the default 0.2 + 5 s
         began = time.monotonic()
         data, _, _ = mon.capture(0.2)
-        assert data.size == int(0.2 * SR) and time.monotonic() - began >= 0.5
+        assert data.size == int(0.2 * SR) and time.monotonic() - began >= 5.5
         print(f"slow start: waited {time.monotonic() - began:.2f} s for the source")
     finally:
         release.set()
@@ -768,7 +768,7 @@ def playout_tests():
     dev = FakeWasapi(stamp=lambda k, t: (0, 0))
     data, t0, lo, logs, rec = run(dev, seconds=1.2)
     err = t0 - dev.arrival_bound(lo)
-    assert -0.0005 < err < 0.015, f"fallback dated {err * 1e3:+.3f} ms off arrival"
+    assert -0.0005 < err < 0.002, f"fallback dated {err * 1e3:+.3f} ms off arrival"
     assert any("not usable" in m for m in logs), logs
 
     # 14. a soundcard the hook cannot reach: its own record(), dated by arrival
@@ -780,7 +780,7 @@ def playout_tests():
     # other packet's arrival is seen: against all of them, a macOS runner's
     # uneven sleeps put this 2.8 ms out
     err = t0 - dev.arrival_bound(lo, step=int(round(ac.BLOCK_S * SR)))
-    assert not rec.hooked and -0.0005 < err < 0.015, err
+    assert not rec.hooked and -0.0005 < err < 0.002, err
     want = ((np.arange(lo, lo + data.size) % 1000) / 1000.0 + 0.01)
     assert np.allclose(data, want, atol=1e-4), "slice is not contiguous"
     assert any("no packet times" in m for m in logs), logs
