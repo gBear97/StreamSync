@@ -211,19 +211,25 @@ def main():
 
     # --- running from source or App Translocation must never self-replace ----
     check("source checkout is not a bundle", updater.installed_app_path(), None)
-    _real_exe = updater.sys.executable
-    try:
-        updater.sys.executable = "/Applications/StreamSync.app/Contents/MacOS/StreamSync"
-        check("installed .app bundle path",
-              updater.installed_app_path(), "/Applications/StreamSync.app")
-        updater.sys.executable = (
-            "/private/var/folders/aa/bb/T/AppTranslocation/1234-5678/d/"
-            "StreamSync.app/Contents/MacOS/StreamSync"
-        )
-        check("AppTranslocation bundle returns None",
-              updater.installed_app_path(), None)
-    finally:
-        updater.sys.executable = _real_exe
+    if os.sep != "/":
+        # A bundle's path is a Mac's. Windows turns it into D:\Applications\...
+        # before it is looked at, so nothing in it is found - and the
+        # translocated one would come out None for that reason, not its own.
+        print("  .app bundle path checks SKIPPED: a Mac's paths")
+    else:
+        _real_exe = updater.sys.executable
+        try:
+            updater.sys.executable = "/Applications/StreamSync.app/Contents/MacOS/StreamSync"
+            check("installed .app bundle path",
+                  updater.installed_app_path(), "/Applications/StreamSync.app")
+            updater.sys.executable = (
+                "/private/var/folders/aa/bb/T/AppTranslocation/1234-5678/d/"
+                "StreamSync.app/Contents/MacOS/StreamSync"
+            )
+            check("AppTranslocation bundle returns None",
+                  updater.installed_app_path(), None)
+        finally:
+            updater.sys.executable = _real_exe
 
     # --- signature verification ---------------------------------------------
     # codesign is macOS-only, so stub it out and check the exact /usr/bin/codesign
