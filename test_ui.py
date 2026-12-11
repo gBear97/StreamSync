@@ -1845,12 +1845,28 @@ def regressions(env, root, app):
     app.device_var.set(saved_dev)
     app.ctl.audio_device = saved_ctl_dev
 
-    # 4. U9: _on_close ignored while _update_installing is True
+    # 4. a quit while an update installs is a quit: every step of the close runs.
+    # (Ignored, a stuck install could only be left by Force Quit.) The steps are
+    # stood in for here, so the test's own app stays open.
+    ran = []
+    names = ("_close_platform", "_cancel_update", "_save_config")
+    real = {n: getattr(app, n) for n in names}
+    real_close, real_destroy = app.ctl.close, app.root.destroy
+    for n in names:
+        setattr(app, n, lambda n=n: ran.append(n))
+    app.ctl.close = lambda: ran.append("ctl.close")
+    app.root.destroy = lambda: ran.append("destroy")
     app._update_installing = True
-    app._on_close()
-    check("U9: _on_close ignored while _update_installing",
-          (app._closing, app._exit_hard), (False, False))
-    app._update_installing = False
+    try:
+        app._on_close()
+    finally:
+        for n in names:
+            setattr(app, n, real[n])
+        app.ctl.close, app.root.destroy = real_close, real_destroy
+        closed = (app._closing, app._exit_hard)
+        app._closing = app._exit_hard = app._update_installing = False
+    check("a quit while an update installs closes the app",
+          (ran, closed), (list(names) + ["ctl.close", "destroy"], (True, True)))
 
     # 5. WatchPartyDialog: src_var trace removed on close; empty code & bare URL rejected
     app._open_watch_party()

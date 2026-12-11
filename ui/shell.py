@@ -940,8 +940,12 @@ class Shell(adapter.PlatformAdapter):
         # spawned when the user picks it, never on startup
 
     def _on_close(self):
-        if self._closing or getattr(self, "_update_installing", False):
+        if self._closing:
             return                    # the close box, Command-Q and an update can each arrive
+        # ...also while an update installs. A quit then leaves the installed
+        # copy exactly as it was (updater.stage clears a half-made copy the
+        # next time), and a quit that did nothing left a stuck install with
+        # no way out but Force Quit, and held up logging out.
         self._closing = True
         try:
             for label, step in (("close platform", self._close_platform),

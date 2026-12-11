@@ -472,18 +472,14 @@ def headless_checks():
         shutil.rmtree(update.updater.downloads[-1][2], ignore_errors=True)
         a.drain()
 
-        # --- Command-Q / _on_close guard during install ----------------------------
-        class GuardedApp(App):
-            def _on_close(self):
-                if self._update_installing:
-                    return
-                self.closes += 1
-
-        g = GuardedApp()
+        # --- Command-Q during install: the app closes, and so does a finished install ---
+        g = App()
         g._on_update_installing()
         check("_update_installing set on update_installing", g._update_installing, True)
         g._on_close()
-        check("user _on_close ignored while installing", g.closes, 0)
+        check("a quit while installing closes the app", g.closes, 1)
+        g = App()
+        g._on_update_installing()
         g._on_update_ready()
         check("_on_update_ready closes via _close_for_update",
               (g.closes, g._update_installing), (1, False))
