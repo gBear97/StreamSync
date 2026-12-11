@@ -744,9 +744,12 @@ class Shell(adapter.PlatformAdapter):
                         self.device_var.set(n)
                         break
             if not self.device_var.get():
+                # The saved device is not connected now: the default is shown,
+                # and the saved name stays the setting - it is what gets saved
+                # on close, and unplugged headphones are no reason to forget
+                # them. (Windows listens to the default meanwhile; the Mac says
+                # the device is not connected.)
                 self.device_var.set(items[0])
-                if self.ctl.audio_device:
-                    self.ctl.audio_device = ""
         if self._settings is not None:
             self._settings.set_devices(items)
         self._show_listen(self._device_label(self.device_var.get()))

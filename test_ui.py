@@ -1840,8 +1840,12 @@ def regressions(env, root, app):
     app.device_var.set("")
     app.ctl.audio_device = "Disconnected USB Headset"
     app._apply_devices(["(default) Speakers", "Speakers"])
-    check("U8: missing saved audio_device falls back and resets ctl.audio_device",
-          (app.device_var.get(), app.ctl.audio_device), ("(default) Speakers", ""))
+    check("a saved device that is not connected: the default is shown, the setting is kept",
+          (app.device_var.get(), app.ctl.audio_device),
+          ("(default) Speakers", "Disconnected USB Headset"))
+    app.device_var.set("")
+    app._apply_devices([])
+    check("an empty device list is taken without an error", app.device_var.get(), "")
     app.device_var.set(saved_dev)
     app.ctl.audio_device = saved_ctl_dev
 
