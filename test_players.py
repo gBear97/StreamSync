@@ -32,6 +32,7 @@ import os
 import pathlib
 import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1140,6 +1141,71 @@ def cancel_and_rate_cleanup():
         mp.stop()
 
 
+def external_handle_kept():
+    """The port and password are made up once and then given back: VLC
+    stays open when StreamSync closes, and a run that made up new ones
+    could not reach it - it started a second VLC beside the first."""
+    first = players.ExternalPlayer(exe="vlc")
+    saved = players.ext_handle({"port": first.port, "password": first.password})
+    assert saved == {"port": first.port, "password": first.password}, saved
+    again = players.ExternalPlayer(exe="vlc", **saved)
+    assert (again.port, again.password, again._auth) == (first.port, first.password, first._auth)
+    # the password goes onto VLC's command line: never one it could read as an option
+    made = [players.ExternalPlayer(exe="vlc").password for _ in range(300)]
+    assert all(players._EXT_SECRET.fullmatch(pw) for pw in made) and len(set(made)) == 300
+    # the settings file can be edited by hand: only a pair this module could have made
+    good = "0123456789abcdef0123456789abcdef"
+    for bad in (None, [], "x", {}, {"port": 9723}, {"password": good},
+                {"port": "9723", "password": good}, {"port": True, "password": good},
+                {"port": 80, "password": good}, {"port": 70000, "password": good},
+                {"port": 9723, "password": "streamsync"}, {"port": 9723, "password": "-" + good},
+                {"port": 9723, "password": good + " --intf rc"}, {"port": 9723, "password": 5},
+                {"port": 9723.0, "password": good}):
+        assert players.ext_handle(bad) is None, bad
+
+    # the saved port now belongs to something else, which this password does
+    # not open: VLC is started on a free one, not left to fail on that one
+    saved_mods = sys.modules.get("matcher"), players.subprocess
+    sys.modules["matcher"] = types.SimpleNamespace(probe=lambda path: (100.0, 0.0))
+    taken = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    taken.bind(("127.0.0.1", 0))
+    taken.listen(1)
+    p = players.ExternalPlayer(exe="vlc", port=taken.getsockname()[1], password=good)
+    try:
+        http = FakeHTTP(p, up=False)
+        spawned = []
+
+        def popen(argv):
+            spawned.append(list(argv))
+            http.up = True
+            return types.SimpleNamespace()
+
+        players.subprocess = types.SimpleNamespace(Popen=popen)
+        p.load("film.mkv")
+        argv, = spawned
+        port = int(argv[argv.index("--http-port") + 1])
+        assert port == p.port != taken.getsockname()[1], (port, p.port)
+        assert argv[argv.index("--http-password") + 1] == good, argv
+        # ...and a free saved port is the one VLC is started on
+        taken.close()
+        q = players.ExternalPlayer(exe="vlc", port=port, password=good)
+        http = FakeHTTP(q, up=False)
+        spawned.clear()
+        q.load("film.mkv")
+        assert int(spawned[0][spawned[0].index("--http-port") + 1]) == port, spawned
+        q.stop()
+    finally:
+        taken.close()
+        p.stop()
+        players.subprocess = saved_mods[1]
+        if saved_mods[0] is None:
+            sys.modules.pop("matcher", None)
+        else:
+            sys.modules["matcher"] = saved_mods[0]
+    print("external VLC: a saved port and password are used again, a hand-edited pair is "
+          "not believed, a port taken by something else is left for a free one")
+
+
 def external_security_and_keepalive():
     """S6: random per-instance credentials and ephemeral ports, _latest() stays
     silent without a poller, _poll() reuses one keep-alive TCP socket, and
@@ -1444,6 +1510,7 @@ def main():
     rapid_small_nudges()
     cancel_and_rate_cleanup()
     external_security_and_keepalive()
+    external_handle_kept()
     player_edge_cases()
     print("PLAYERS TEST PASSED")
 

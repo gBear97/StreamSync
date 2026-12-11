@@ -30,6 +30,7 @@ import http.client
 import json
 import math
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -79,12 +80,40 @@ SLOW_SEEK = 2.0
 CLOCK_EVENTS = 4
 EXT_PORT = 9723             # legacy default; ExternalPlayer picks an ephemeral port
 EXT_PASSWORD = None         # legacy symbol; ExternalPlayer generates a random secret
+# Both are made up once and then kept: the controller hands back the pair
+# it saved with the settings (ext_handle checks it). VLC stays open when
+# StreamSync closes, and only the same port and password reach it again -
+# a new pair every run left that VLC running beside a second one.
+_EXT_SECRET = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{15,127}")
 
 
 def _free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _port_free(port):
+    """Whether VLC could listen on 127.0.0.1:`port` now."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+
+
+def ext_handle(value):
+    """A saved {"port", "password"} for ExternalPlayer if it is one this
+    module could have made up, else None: the settings file can be edited
+    by hand, and the password goes onto VLC's command line."""
+    if not isinstance(value, dict):
+        return None
+    port, password = value.get("port"), value.get("password")
+    if (isinstance(port, int) and not isinstance(port, bool) and 1024 <= port <= 65535
+            and isinstance(password, str) and _EXT_SECRET.fullmatch(password)):
+        return {"port": port, "password": password}
+    return None
 
 if sys.platform == "darwin":
     VLC_EXE_CANDIDATES = [
@@ -870,7 +899,7 @@ class ExternalPlayer(_ClosedLoop):
     def __init__(self, exe=None, port=None, password=None):
         self.exe = exe or self._find_vlc()
         self.port = _free_port() if port is None else port
-        self.password = secrets.token_urlsafe(18) if password is None else password
+        self.password = secrets.token_hex(16) if password is None else password
         self.proc = None
         self.has_media = False
         self.duration = None
@@ -957,6 +986,11 @@ class ExternalPlayer(_ClosedLoop):
                 # and the film already playing carries on
                 self._cmd("in_play", path, key="input")
             else:
+                if not _port_free(self.port):
+                    # something else has the port - another program, or a
+                    # VLC this password does not open: VLC could not listen
+                    # there, and would be given up on after 12 s
+                    self.port = _free_port()
                 argv = [
                     self.exe, "--extraintf", "http",
                     "--http-host", "127.0.0.1",

@@ -1092,6 +1092,62 @@ def test_line_up_places_film():
           "drift corrections; a setting change moves the film")
 
 
+def test_external_vlc_handle_saved():
+    """The external VLC's port and password are saved with the settings and
+    handed to the next run's player: VLC stays open when StreamSync closes,
+    and only they reach it again."""
+    import json
+    import os
+    import tempfile
+    saved_path, saved_cls = controller.CONFIG_PATH, controller.ExternalPlayer
+    made = []
+
+    class Ext(FilmPlayer):
+        def __init__(self, port=None, password=None):
+            super().__init__(time.perf_counter)
+            self.port = 40000 + len(made) if port is None else port
+            self.password = "feedc0de" * 4 if password is None else password
+            made.append((port, password))
+
+        def set_mute(self, m):
+            pass
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "streamsync.json")
+        controller.CONFIG_PATH = controller.Path(path)
+        controller.ExternalPlayer = Ext
+        try:
+            ctl, *_ = make()
+            ctl.save_config({})
+            with open(path, encoding="utf-8") as f:
+                assert "external_vlc" not in json.loads(f.read())   # never used: nothing to keep
+            assert ctl.use_external(True) is None and made == [(None, None)], made
+            ctl.save_config({})
+            with open(path, encoding="utf-8") as f:
+                assert json.loads(f.read())["external_vlc"] == \
+                    {"port": 40000, "password": "feedc0de" * 4}
+            # the next run: the same pair, and kept through a run that never uses VLC
+            back, *_ = make()
+            back.load_config()
+            back.save_config({})
+            back, *_ = make()
+            back.load_config()
+            assert back.use_external(True) is None
+            assert made[-1] == (40000, "feedc0de" * 4), made
+            # a pair edited by hand is not passed on
+            with open(path, encoding="utf-8") as f:
+                cfg = json.loads(f.read())
+            cfg["external_vlc"] = {"port": 40000, "password": "-I rc"}
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(json.dumps(cfg))
+            odd, *_ = make()
+            odd.load_config()
+            assert odd.use_external(True) is None and made[-1] == (None, None), made
+        finally:
+            controller.CONFIG_PATH, controller.ExternalPlayer = saved_path, saved_cls
+    print("external VLC: its port and password are saved, and the next run's player gets them")
+
+
 def test_picture_settings_saved():
     import json
     import os
@@ -2741,6 +2797,7 @@ def main():
     test_failed_load_keeps_film()
     test_line_up_places_film()
     test_picture_settings_saved()
+    test_external_vlc_handle_saved()
     test_measure_stream_picture()
     test_film_window_timed_after_sync()
     test_inexact_sync_made_exact_later()

@@ -50,7 +50,7 @@ import hosting
 import matcher
 import picture_timing
 import session
-from players import ExternalPlayer, VLCError
+from players import ExternalPlayer, VLCError, ext_handle
 
 CONFIG_PATH = Path.home() / ".streamsync.json"
 SEARCH_WINDOW = 120.0      # a hinted sync searches this far either side
@@ -469,6 +469,7 @@ class SyncController:
         self._disp = None
         self._line_epoch = 0
         self._line_lock = threading.Lock()
+        self._ext_saved = None       # the external VLC's saved port and password, if any
         self._surveyed = None        # the film whose typical level was surveyed
         self._prefetching = False
         self.relay_url = "ws://localhost:8765"
@@ -595,7 +596,9 @@ class SyncController:
         or None on success."""
         try:
             if self.external is None:
-                self.external = ExternalPlayer()
+                # by the port and password saved with the settings, so a VLC
+                # left open by the last run is taken up again, not doubled
+                self.external = ExternalPlayer(**(self._ext_saved or {}))
         except VLCError as e:
             return str(e)
         self.embedded.pause()
@@ -2388,6 +2391,11 @@ class SyncController:
             "stream_key": self.stream_key,
             "film_lead": self.film_lead,
         })
+        ext = self.external
+        handle = ext_handle({"port": getattr(ext, "port", None),
+                             "password": getattr(ext, "password", None)}) or self._ext_saved
+        if handle:
+            cfg["external_vlc"] = handle
         payload = json.dumps(cfg)
         try:
             fd, tmp_name = tempfile.mkstemp(prefix=".streamsync-", suffix=".tmp",
@@ -2461,6 +2469,7 @@ class SyncController:
         lead = cfg.get("film_lead")
         if self._finite_num(lead) and LEAD_RANGE[0] <= lead <= LEAD_RANGE[1]:
             self.film_lead = float(lead)
+        self._ext_saved = ext_handle(cfg.get("external_vlc"))
         return cfg
 
     def film_to_restore(self, cfg):
