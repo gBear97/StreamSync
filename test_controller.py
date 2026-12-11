@@ -2404,24 +2404,26 @@ def test_line_thread_safety_and_epoch():
     print("A3: _line lock prevents concurrent races; stale _watch_displaced epoch ignored")
 
 
-def test_displaced_clears_and_real_pause_followed():
-    """A4: returning to own-place sound clears _disp promptly, and a real pause
-    of ~WATCH_DISP_TOL without active displaced sound follows the stream's sound."""
+def test_displaced_offset_outlives_own_place_sound():
+    """The offset the film's sound was found at is kept while the film is
+    heard at its own place: in a stretch whose dialogue is in place and
+    whose music is displaced, every line of dialogue would otherwise wipe
+    it, and the next bar of music would pause the film again. It goes
+    WATCH_DISP_LAPSE after it was last heard there, not before."""
     ctl, stream, player, clock, q, state = differing_copy()
     stream.sound_lag = -2.0
     watch(ctl, clock, 6.0, state=state)
     assert ctl._disp is not None, "expected displaced sound to be noted"
+    d = ctl._disp["d"]
     stream.sound_lag = 0.0
     watch(ctl, clock, 4.0, state=state)
-    assert ctl._disp is None, f"_disp was not cleared after own-place sound returned: {ctl._disp}"
-    # Now pause the stream for 2.0 s (= WATCH_DISP_TOL) and resume: must follow sound
-    stream.pause()
-    watch(ctl, clock, 2.0, state=state)
-    assert not player.playing
-    stream.play()
-    watch(ctl, clock, 2.0, state=state)
-    assert in_sync(player, stream), f"real 2s pause was mis-placed: {player.pos() - stream.pos():+.2f}s"
-    print("A4: _disp clears after sustained own-place looks; real 2s pause follows sound")
+    assert player.playing and ctl._disp is not None and ctl._disp["d"] == d, ctl._disp
+    stream.sound_lag = -2.0
+    pauses = sum(1 for m in controller.diagnostics.lines if m.startswith("watch: paused"))
+    watch(ctl, clock, 4.0, state=state)
+    assert player.playing and in_sync(player, stream), "the hold did not carry over the dialogue"
+    assert sum(1 for m in controller.diagnostics.lines if m.startswith("watch: paused")) == pauses
+    print("the displaced-sound offset is kept through sound heard at the film's own place")
 
 
 def test_auto_probe_uses_centre_when_latched():
@@ -2778,7 +2780,7 @@ def main():
     test_watch_settings_saved()
     test_watch_failures_reported()
     test_line_thread_safety_and_epoch()
-    test_displaced_clears_and_real_pause_followed()
+    test_displaced_offset_outlives_own_place_sound()
     test_auto_probe_uses_centre_when_latched()
     test_far_hit_invalidation()
     test_stale_workers_and_failed_switch()

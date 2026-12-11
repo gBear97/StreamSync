@@ -221,8 +221,6 @@ WATCH_DISP_MAX = 3.0       # sound found within this of the film's place, yet no
 WATCH_DISP_TOL = 0.5       # ...(further than this: looks reach 0.4 s), may be displaced sound;
 WATCH_DISP_EVERY = 2.0     # looked for at most this often, while looks miss the film,
 WATCH_DISP_LAPSE = 45.0    # ...and forgotten once not heard there for this long
-WATCH_DISP_CLEAR_LOOKS = 15  # consecutive clear own-place looks that clear stale _disp (~1.5 s)
-WATCH_DISP_ACTIVE = 2.0    # s: _disp seen within this of a stop counts as active on resume
 WATCH_LINE_LOOKS = 4       # the film is on the stream's time while this many looks
 WATCH_LINE_KEEP = 60.0     # ...in the last this many seconds heard it at its own place,
 WATCH_LINE_SINCE = 180.0   # ...and it has played this long since it was last put where its sound is
@@ -470,7 +468,6 @@ class SyncController:
         self._line_since = None
         self._disp = None
         self._line_epoch = 0
-        self._own_heard_streak = 0
         self._line_lock = threading.Lock()
         self._surveyed = None        # the film whose typical level was surveyed
         self._prefetching = False
@@ -524,7 +521,6 @@ class SyncController:
             self._line.clear()
             self._line_since = None
             self._disp = None
-            self._own_heard_streak = 0
             self._line_epoch += 1
 
     def _loopback(self):
@@ -1276,9 +1272,6 @@ class SyncController:
                     line.popleft()
                 if self._line_since is None:
                     self._line_since = t0    # ...for the first time since it was put there
-                self._own_heard_streak += 1
-                if self._own_heard_streak >= WATCH_DISP_CLEAR_LOOKS:
-                    self._disp = None
             if state["mode"] == "override":
                 state["mode"] = "playing"
                 diagnostics.log("watch: the film is heard again - following the stream's pauses")
@@ -1286,8 +1279,6 @@ class SyncController:
             self._watch_drift(state, p, at, t0, path, player, gen)
             return WATCH_TICK
         state["drift"] = []
-        with self._line_lock:
-            self._own_heard_streak = 0
         if state["mode"] == "override":
             self._watch_show(state, "override")
             return WATCH_TICK
@@ -1335,7 +1326,6 @@ class SyncController:
             self._line.clear()
             self._line_since = None
             self._disp = None
-            self._own_heard_streak = 0
             self._line_epoch += 1
         if was_on:
             diagnostics.log(f"watch: the film follows its sound ({why}) - not held to its "
@@ -1431,7 +1421,6 @@ class SyncController:
             if known is not None and t - known["seen"] > WATCH_DISP_LAPSE:
                 known = None
             self._disp = {"d": off, "seen": t}
-            self._own_heard_streak = 0
             log_it = known is None or abs(known["d"] - off) > WATCH_DISP_TOL
         if log_it:
             diagnostics.log(f"watch: the film's sound is in the stream {off:+.2f} s from the "
@@ -1475,9 +1464,7 @@ class SyncController:
         disp = self._displaced(stopped)
         if disp is not None:
             back = off - disp["d"]           # the stream itself, were this the displaced sound
-            active = (stopped - disp["seen"]) <= WATCH_DISP_ACTIVE
-            if ((abs(back) <= WATCH_DISP_TOL and (off > 0 or -off > slack or active))
-                    or (off < 0 and -off > slack and -slack <= back <= 0)):
+            if abs(back) <= WATCH_DISP_TOL or (off < 0 and -off > slack and -slack <= back <= 0):
                 self._touch_displaced(t0)
                 return (where - disp["d"],
                         f", its sound {disp['d']:+.2f} s from the film's here", True)
