@@ -402,15 +402,22 @@ def download_verified(asset, release, dest_dir, progress=None,
 # so every way out of it - swapped, put back or failed - leaves nothing in
 # the temp folder, where each update left one before (sweep_downloads
 # clears those).
+# The app quits as soon as it has started this, but a close that hangs
+# lasts until the user ends the app by hand. That is waited for - ten
+# minutes, not thirty seconds: given up on, the update the user asked for
+# never happened and nothing said so. If the app is still there after
+# that, the staged copy goes too, so nothing half-done is left beside it.
+SWAP_TRIES = 3000            # x 0.2 s
 _SWAP = r"""#!/bin/sh
 rm -f -- "$0"
-PID="$1"; APP="$2"; NEW="$3"; OLD="$APP.old"
+PID="$1"; APP="$2"; NEW="$3"; TRIES="${4:-3000}"; OLD="$APP.old"
 i=0
-while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
+while kill -0 "$PID" 2>/dev/null && [ $i -lt "$TRIES" ]; do
     sleep 0.2
     i=$((i + 1))
 done
 if kill -0 "$PID" 2>/dev/null; then
+    rm -rf -- "$NEW"
     exit 1
 fi
 rm -rf -- "$OLD" || exit 1
@@ -606,13 +613,13 @@ def stage(dmg_path, app_path, log=print, expected_version=None):
     return staged
 
 
-def swap_and_relaunch(app_path, staged):
+def swap_and_relaunch(app_path, staged, tries=SWAP_TRIES):
     """Hand the swap to a detached helper and tell the caller to quit."""
     fd, script = tempfile.mkstemp(prefix="streamsync-swap-", suffix=".sh")
     with os.fdopen(fd, "w") as f:
         f.write(_SWAP)
     os.chmod(script, 0o755)
-    subprocess.Popen(["/bin/sh", script, str(os.getpid()), app_path, staged],
+    subprocess.Popen(["/bin/sh", script, str(os.getpid()), app_path, staged, str(int(tries))],
                      start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

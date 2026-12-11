@@ -1076,7 +1076,7 @@ def main():
         or not os.path.basename(p).startswith(updater.SWAP_PREFIX)], [])
 
     # --- the Mac's swap script: it swaps, relaunches, and leaves nothing ----
-    def _swap(staged=True):
+    def _swap(staged=True, still_running=False):
         folder = tempfile.mkdtemp(prefix="swap-test-")
         _roots.append(folder)
         app = os.path.join(folder, "Applications", "StreamSync.app")
@@ -1094,15 +1094,22 @@ def main():
         gone.wait()
         started = []
         real = os.getpid, tempfile.tempdir, os.environ["PATH"], _sp.Popen
-        os.getpid = lambda: gone.pid
+        if not still_running:        # else this test's own process: an app that has not quit
+            os.getpid = lambda: gone.pid
         tempfile.tempdir = folder
         os.environ["PATH"] = bin_dir + os.pathsep + real[2]
         _sp.Popen = lambda *a, **kw: started.append(real[3](*a, **kw)) or started[-1]
+        began = time.monotonic()
         try:
-            updater.swap_and_relaunch(app, new)
+            if still_running:
+                updater.swap_and_relaunch(app, new, tries=5)     # a second, not ten minutes
+            else:
+                updater.swap_and_relaunch(app, new)
         finally:
             os.getpid, tempfile.tempdir, os.environ["PATH"], _sp.Popen = real
         code = started[0].wait(30)
+        if still_running:
+            check("swap: an app still running was waited for", time.monotonic() - began >= 0.9, True)
         said = None
         if os.path.exists(asked):
             with open(asked) as f:
@@ -1133,6 +1140,18 @@ def main():
         check("failed swap: says so, the old app back, nothing opened",
               (code, _plist(app), os.path.exists(app + ".old"), said), (1, 1, False, None))
         check("failed swap: its script gone too", updater.old_swap_scripts(folder), [])
+        # An app that never quits (a close that hangs): nothing is swapped under it, and
+        # the staged copy is not left beside it. It is waited for ten minutes - the
+        # thirty seconds it was given were how an update came to nothing without a word.
+        check("swap: waits ten minutes for the app to quit",
+              (updater.SWAP_TRIES * 0.2, '"${4:-3000}"' in updater._SWAP), (600.0, True))
+        folder, app, code, said = _swap(still_running=True)
+        check("swap under a running app: refused, the app untouched, the staged copy cleared, "
+              "nothing opened",
+              (code, _plist(app), os.path.exists(app + ".old"),
+               os.path.exists(os.path.join(folder, "staged", "StreamSync.app")), said),
+              (1, 1, False, False, None))
+        check("swap under a running app: its script gone too", updater.old_swap_scripts(folder), [])
 
     # Old swap scripts cleared by sweep
     root = tempfile.mkdtemp(prefix="sweep-test-")
