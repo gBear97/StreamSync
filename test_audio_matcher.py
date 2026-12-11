@@ -693,7 +693,9 @@ def regressions(tmp, clip):
         audio_matcher.CHUNK_S = saved_chunk
         audio_matcher._cache.clear()
 
-    # Wide paused film_presence: silent slice at `at` does NOT blind a wider search window;
+    # film_presence where the film is quiet at its place: not judged, however wide the look
+    # (a paused look that judged the loud sound elsewhere in its reach let a streamer's voice
+    # over a stopped stream start a resume: 3x the looks that could, in the voice test);
     # prep_capture is skipped on quiet / silent / precomputed feats; hop residual is eliminated.
     hole_x = (0.3 * rng.standard_normal(int(35 * SR))).astype(np.float32)
     # Give it temporal structure so NCC peak stands clear
@@ -715,7 +717,7 @@ def regressions(tmp, clip):
     p_narrow = audio_matcher.film_presence(hole_wav, cap_after, 48000, 15.1)
     assert p_narrow.state == "quiet", f"narrow look inside hole should be quiet: {p_narrow}"
     p_wide = audio_matcher.film_presence(hole_wav, cap_after, 48000, 15.1, lo=-2.6, hi=2.0)
-    assert p_wide.state == "heard" and abs((15.1 + p_wide.shift) - 16.3) < 0.03, p_wide
+    assert p_wide.state == "quiet", f"wide look from inside the hole should be quiet: {p_wide}"
 
     # prep_capture skipped on quiet, digital silence, and precomputed feats
     real_prep = audio_matcher.prep_capture
@@ -743,8 +745,8 @@ def regressions(tmp, clip):
     at_vals = [16.300 + k * 0.003 for k in range(6)]
     places = [a + audio_matcher.film_presence(hole_wav, cap_after, 48000, a).shift for a in at_vals]
     assert max(places) - min(places) < 0.002, f"hop rounding bias leaked into at+shift: {places}"
-    print("film_presence: wide paused look sees past local quiet slice; prep_capture skipped "
-          "when unused; sub-hop residual eliminated")
+    print("film_presence: a film quiet at its place is not judged, narrow look or wide; "
+          "prep_capture skipped when unused; sub-hop residual eliminated")
 
     # Mod-4 alignment & subprocess timeout -> MatchError
     real_run = audio_matcher.subprocess.run

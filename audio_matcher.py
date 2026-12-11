@@ -787,18 +787,8 @@ def film_presence(path, samples, sr, at, lo=-PRESENCE_SEARCH, hi=PRESENCE_SEARCH
     window = block.level_db[w0:w0 + L]
     level = float(np.median(window)) - typical
     loud = float(np.mean(window > thresh))
-    wide = (hi - lo) > 2 * PRESENCE_SEARCH + 1e-6
     if loud < PRESENCE_LOUD_FRAC:
-        if not wide:
-            return Presence("quiet", None, 0.0, level, loud)
-        # Wide paused resume look: [at, at + L] may sit on a quiet pause
-        # right after dialogue while loud sound sits elsewhere in the span.
-        above = (block.level_db[i0 - s_lo:i0 + L + s_hi] > thresh).astype(np.int32)
-        cs = np.concatenate(([0], np.cumsum(above)))
-        max_loud = float((cs[L:] - cs[:-L]).max(initial=0)) / L
-        if max_loud < PRESENCE_LOUD_FRAC:
-            return Presence("quiet", None, 0.0, level, loud)
-        loud = max_loud
+        return Presence("quiet", None, 0.0, level, loud)
     if silent:
         return Presence("missing", None, 0.0, level, loud)   # digital silence
     if C is None:
