@@ -105,6 +105,7 @@ class Adapter(adapter.PlatformAdapter):
 
     def _init_platform(self):
         self.stream_hwnd = None      # user-pinned stream browser window (stream_window != "")
+        self._found_hwnd = None      # stream window last found, the user's pick or not
         self._swapped_hwnd = None    # stream window restored by the active pause swap
         self._measure_hwnd = None    # stream window unminimized by picture timing
         self._win_map = {}
@@ -265,11 +266,22 @@ class Adapter(adapter.PlatformAdapter):
     def _on_stream_pick(self, _event=None):
         title = self.stream_var.get()
         self.stream_hwnd = self._win_map.get(title) if title else None
+        self._found_hwnd = None      # a pick, Automatic too: looked for afresh
         self.stream_window = title
         self._save_config()
 
     def _pinned_stream_hwnd(self):
         return self.stream_hwnd if self.stream_window else None
+
+    def _stream_hint(self):
+        """The window to try first: the user's pick, else the one found
+        the last time, for as long as it is open. The search goes by the
+        windows' order and titles, and both change between pauses: the
+        stream's window drops to the back when it is minimized after a
+        pause, so with a second window that looks like the stream (a chat
+        pop-out) the next pause brought that one forward; and a tab
+        switched in the stream's window gives it another title."""
+        return self._pinned_stream_hwnd() or self._found_hwnd
 
     # --- seam 3b: picture timing -------------------------------------------
 
@@ -297,10 +309,11 @@ class Adapter(adapter.PlatformAdapter):
         return screencap.grab, film_picture_rect
 
     def _stream_for_measure(self):
-        hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(), self.stream_window)
+        hwnd = windowctl.find_stream_window(self._stream_hint(), self.stream_window)
         if hwnd is None:
             return None, "", ("Couldn't find the stream window - pick it in Settings > "
                               "Stream window (Refresh lists what's open).")
+        self._found_hwnd = hwnd
         # A browser draws nothing while minimized or covered, so it comes up
         # for the measurement; minimized before, it goes back after.
         self._measure_restore = windowctl.is_minimized(hwnd)
@@ -325,7 +338,7 @@ class Adapter(adapter.PlatformAdapter):
             windowctl.minimize(hwnd)
 
     def _note_stream(self):
-        hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(), self.stream_window)
+        hwnd = windowctl.find_stream_window(self._stream_hint(), self.stream_window)
         if hwnd:
             self.ctl.set_stream_key(picture_timing.channel_key(windowctl.window_title(hwnd)))
 
@@ -340,13 +353,14 @@ class Adapter(adapter.PlatformAdapter):
                         + (f" ({why})" if why else ""))
         try:
             if show:
-                hwnd = windowctl.find_stream_window(self._pinned_stream_hwnd(),
+                hwnd = windowctl.find_stream_window(self._stream_hint(),
                                                     self.stream_window)
                 if hwnd is None:
                     diagnostics.log("swap: no stream window found")
                     self._set_status("Couldn't find the stream window - pick it in "
                                      "Settings > Stream window (Refresh lists what's open).")
                     return
+                self._found_hwnd = hwnd
                 hid_embedded = False
                 hid_ext = None
                 if self.player is self.embedded:

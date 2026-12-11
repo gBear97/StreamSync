@@ -517,7 +517,7 @@ def test_stream_hwnd_separation():
     OTHER = 0xB1
     TITLES[OTHER] = "Stream 2 - Twitch - Firefox"
     try:
-        # Automatic mode never pins self.stream_hwnd across swaps
+        # Automatic mode never pins self.stream_hwnd across swaps...
         app, film = make()
         assert app.stream_window == "" and app.stream_hwnd is None
         pause(app)
@@ -525,7 +525,18 @@ def test_stream_hwnd_separation():
         assert app._swapped_hwnd == BROWSER
         play(app)
         assert app._swapped_hwnd is None
+        # ...but the window it found is the next pause's too, while it is open: minimized
+        # after a pause it is last in the windows' order, and a second window that looks
+        # like the stream (a chat pop-out) would be what the search finds next
         wc.found_stream = OTHER
+        wc.find_calls.clear()
+        pause(app)
+        assert wc.find_calls[-1] == (BROWSER, ""), wc.find_calls
+        assert app._swapped_hwnd == BROWSER and app.stream_hwnd is None
+        play(app)
+        # a pick in Settings - Automatic too - lets go of it
+        app.stream_var.set("")
+        app._on_stream_pick()
         wc.find_calls.clear()
         pause(app)
         assert wc.find_calls[-1] == (None, ""), wc.find_calls
@@ -547,6 +558,7 @@ def test_stream_hwnd_separation():
         rect_fn, _key, err = app._stream_for_measure()
         assert err == "" and rect_fn is not None
         assert app.stream_hwnd is None and app._measure_hwnd == OTHER
+        assert app._found_hwnd == OTHER, "the window timed was not kept for the next pause"
         app._win_map = {"Picked": BROWSER}
         app.stream_var.set("Picked")
         app._on_stream_pick()
@@ -555,7 +567,8 @@ def test_stream_hwnd_separation():
         assert ("minimize", OTHER) in wc.calls and ("minimize", BROWSER) not in wc.calls
     finally:
         TITLES.pop(OTHER, None)
-    print("swap & measure: stream_hwnd stays strictly for user-pinned picks")
+    print("swap & measure: stream_hwnd stays strictly for user-pinned picks; the window "
+          "found is kept between pauses until a pick")
 
 
 def test_swap_failure_rollback_and_resume_resilience():
