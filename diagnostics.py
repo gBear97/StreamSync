@@ -27,6 +27,7 @@ import ctypes
 import logging
 import os
 import platform
+import posixpath
 import re
 import struct
 import subprocess
@@ -385,7 +386,8 @@ def _spotlight_vlc():
                timeout=15, include_stderr=False, check_rc=True)
     if not out:
         return []
-    return [os.path.join(p.strip(), "Contents/MacOS/lib/libvlc.dylib")
+    # Mac paths, joined by the Mac's rules whichever system the tests run on
+    return [posixpath.join(p.strip(), "Contents/MacOS/lib/libvlc.dylib")
             for p in out.splitlines() if p.strip()]
 
 

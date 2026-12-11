@@ -31,6 +31,7 @@ a fake Tk on all three.
 """
 
 import os
+import posixpath
 import queue
 import re
 import shutil
@@ -69,7 +70,9 @@ FULLSCREEN_SETTLE = 3.0
 def _translocated(exe=None):
     """Whether macOS is running the app from a read-only copy of its own
     (see UPDATE_UNAVAILABLE_MOVED)."""
-    return "/AppTranslocation/" in os.path.abspath(exe or sys.executable)
+    # a Mac path, read by the Mac's rules: the tests run this on Windows too,
+    # where os.path would turn its slashes round
+    return "/AppTranslocation/" in posixpath.abspath(exe or sys.executable)
 
 
 class Adapter(adapter.PlatformAdapter):

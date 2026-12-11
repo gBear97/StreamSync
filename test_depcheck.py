@@ -225,8 +225,11 @@ def test_configure_vlc_env():
         assert "PYTHON_VLC_MODULE_PATH" not in os.environ
 
         # Non-standard macOS path -> exports both lib and plugins path
-        custom_lib = os.path.join(tmp, "VLC.app/Contents/MacOS/lib/libvlc.dylib")
-        custom_plugins = os.path.join(tmp, "VLC.app/Contents/MacOS/plugins")
+        # (joined part by part: the plugins folder is worked out from the
+        # library's, and on Windows that comes back with its own separator)
+        mac_os = os.path.join(tmp, "VLC.app", "Contents", "MacOS")
+        custom_lib = os.path.join(mac_os, "lib", "libvlc.dylib")
+        custom_plugins = os.path.join(mac_os, "plugins")
         os.makedirs(os.path.dirname(custom_lib))
         os.makedirs(custom_plugins)
         open(custom_lib, "wb").close()
