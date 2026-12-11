@@ -1033,11 +1033,18 @@ class ViewerSession:
                     if (isinstance(chunks, bool) or not isinstance(chunks, int)
                             or not (1 <= chunks <= MAX_FP_CHUNKS)):
                         raise ValueError("invalid fp_meta chunks")
+                    # The film's length is only for telling a different cut
+                    # apart (verify_media), and a host whose file gives none
+                    # sends 0: a length that cannot be used is no length -
+                    # not a reason to drop the header, without which the
+                    # viewer waits a minute and then fails.
                     dur = msg.get("duration")
-                    if dur is not None:
+                    try:
                         dur = float(dur)
-                        if not math.isfinite(dur) or dur <= 0:
-                            raise ValueError("invalid fp_meta duration")
+                        if isinstance(msg.get("duration"), bool) or not math.isfinite(dur) or dur <= 0:
+                            dur = None
+                    except (TypeError, ValueError, OverflowError):
+                        dur = None
                     with self._fp_lock:
                         if not self.verified:
                             self._fp_meta = dict(msg, chunks=chunks, duration=dur)

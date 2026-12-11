@@ -452,12 +452,21 @@ def untrusted_messages_rejected():
                 {"type": "fp_meta", "chunks": -1, "duration": 100.0},
                 {"type": "fp_meta", "chunks": session.MAX_FP_CHUNKS + 1, "duration": 100.0},
                 {"type": "fp_meta", "chunks": True, "duration": 100.0},
-                {"type": "fp_meta", "chunks": 1, "duration": float("nan")},
                 {"type": "fp_chunk", "i": -1, "data": valid_b64},
                 {"type": "fp_chunk", "i": session.MAX_FP_CHUNKS, "data": valid_b64},
                 {"type": "fp_chunk", "i": True, "data": valid_b64},
                 {"type": "fp_chunk", "i": 0, "data": "!!!not-base64!!!"}):
             v.inbox.put(bad_msg)
+        # a length that cannot be used (a host whose file gives none sends 0) is no
+        # length, and the header stands: dropped, the viewer failed a minute later
+        for n, odd in enumerate((0, 0.0, -5.0, float("nan"), float("inf"), "long", None, True, [7])):
+            v.inbox.put({"type": "fp_meta", "chunks": 3 + n, "duration": odd})
+            wait(lambda: v._fp_meta is not None and v._fp_meta["chunks"] == 3 + n, 2.0,
+                 f"fp_meta kept with duration {odd!r}")
+            assert v._fp_meta["duration"] is None, (odd, v._fp_meta)
+        v.inbox.put({"type": "fp_meta", "chunks": 1})
+        wait(lambda: v._fp_meta["chunks"] == 1, 2.0, "fp_meta kept without a duration")
+        assert v._fp_meta["duration"] is None
         # Valid fp_meta (2 chunks) + chunks 0, 1 + out-of-range chunk 2
         v.inbox.put({"type": "fp_meta", "chunks": 2, "duration": 120.0})
         v.inbox.put({"type": "fp_chunk", "i": 0, "data": valid_b64})
@@ -467,6 +476,7 @@ def untrusted_messages_rejected():
 
         wait(lambda: sorted(v._fp_chunks) == [0, 1], 2.0, "valid fp_chunks only")
         assert v._fp_meta["chunks"] == 2 and 2 not in v._fp_chunks
+        assert v._fp_meta["duration"] == 120.0
         wait(lambda: v.player.called("pause_at"), 2.0, "valid state after bad frames")
     finally:
         end(v)
