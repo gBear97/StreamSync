@@ -289,7 +289,8 @@ def multi_address_timeout_budget():
     ordered = ntpclock._order_addrs(raw)
     assert [x[4][0] for x in ordered] == ["::1", "127.0.0.1", "::2", "127.0.0.2"], ordered
 
-    # 4 blackholed addresses share ONE timeout budget (~0.4 s, NOT 4 * 0.4 = 1.6 s)
+    # 4 blackholed addresses share ONE timeout budget (~0.4 s, NOT 4 * 0.4 = 1.6 s),
+    # the first two half of it each: no address is given less than that
     silent_srvs = [FakeNTPServer(lambda req, a, s: None) for _ in range(4)]
     good_srv = FakeNTPServer(lambda req, a, s: build_reply(
         req[40:48], time.time(), time.time()))
@@ -304,10 +305,11 @@ def multi_address_timeout_budget():
         expect_error("all 4 blackholed", lambda: ntpclock._query("multi.test", timeout=0.4))
         dt = time.monotonic() - t0
         assert 0.3 <= dt < 0.85, f"multi-address timeout multiplied: {dt:.2f}s"
-        assert all(len(s.received) == 1 for s in silent_srvs), [len(s.received) for s in silent_srvs]
+        assert [len(s.received) for s in silent_srvs] == [1, 1, 0, 0], \
+            [len(s.received) for s in silent_srvs]
 
-        # 2 blackholed addresses followed by a working address succeed within one budget
-        mixed = blackholes[:2] + [
+        # a blackholed address followed by a working address succeeds within one budget
+        mixed = blackholes[:1] + [
             (socket.AF_INET, socket.SOCK_DGRAM, 0, "", (good_srv.host, good_srv.port))
         ]
         ntpclock.socket.getaddrinfo = lambda host, port, type=0: list(mixed)
@@ -317,12 +319,27 @@ def multi_address_timeout_budget():
         assert dt < 0.65, dt
         assert abs((time.perf_counter() + off) - time.time()) < 0.1
         assert 0.0 <= rtt < 0.3
+
+        # a slow link: the answer takes 0.45 s of a 1.0 s timeout, and the name has eight
+        # addresses. An even share each (0.125 s) gave up on every one before it came.
+        def slow(req, a, s):
+            time.sleep(0.45)
+            return build_reply(req[40:48], time.time(), time.time())
+        slow_srv = FakeNTPServer(slow)
+        silent_srvs.append(slow_srv)
+        eight = [(socket.AF_INET, socket.SOCK_DGRAM, 0, "", (slow_srv.host, slow_srv.port))] \
+            + 2 * blackholes[:3] + blackholes[3:]
+        assert len(eight) == 8
+        ntpclock.socket.getaddrinfo = lambda host, port, type=0: list(eight)
+        t0 = time.monotonic()
+        off, rtt = ntpclock._query("multi.test", timeout=1.0)
+        assert 0.4 <= time.monotonic() - t0 < 0.9 and 0.4 <= rtt < 0.9, (time.monotonic() - t0, rtt)
     finally:
         ntpclock.socket.getaddrinfo = real_getaddrinfo
         for s in silent_srvs:
             s.stop()
         good_srv.stop()
-    print("multi-address: overall timeout budget enforced and fallback succeeds")
+    print("multi-address: overall timeout budget enforced, fallback succeeds, a slow answer is waited for")
 
 
 def main():

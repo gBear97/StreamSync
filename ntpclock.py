@@ -70,7 +70,14 @@ def _query(server, timeout=2.0, port=123):
         left = deadline - time.monotonic()
         if left <= 0:
             break
-        per_try = left / (len(infos) - i)
+        # An even share of the time that is left, but never under half the
+        # whole: a name can have eight addresses, and an even share of 2 s
+        # was a quarter of a second each - a slow link's answer, which one
+        # address used to be given the whole 2 s for, came after every one
+        # of them had been given up on. So an address that swallows the
+        # request leaves time for one more - the other family's, as they
+        # are ordered - and an address that fails at once costs nothing.
+        per_try = max(left / (len(infos) - i), min(left, timeout / 2))
         tx_nonce = os.urandom(8)
         packet = b"\x1b" + 39 * b"\x00" + tx_nonce
         try:
