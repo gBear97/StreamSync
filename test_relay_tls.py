@@ -142,7 +142,7 @@ def check_schemes_and_static_guard():
             check(f"{url}: opened once", len(fake.calls), 1)
             ok(f"{url}: given netcerts' shared context",
                kw.get("ssl") is netcerts.context())
-            check(f"{url}: max_size", kw.get("max_size", "absent"), session.MAX_MSG)
+            check(f"{url}: max_size", kw.get("max_size", "absent"), session.MAX_FRAME)
             check(f"{url}: open_timeout", kw.get("open_timeout"), 10)
             link.close()
 
@@ -152,7 +152,7 @@ def check_schemes_and_static_guard():
             fake = wsclient.connect = FakeConnect()
             session.Link(url, queue.Queue()).close()
             check(f"{url}: arguments", fake.calls,
-                  [(url, {"max_size": session.MAX_MSG, "open_timeout": 10})])
+                  [(url, {"max_size": session.MAX_FRAME, "open_timeout": 10})])
 
         # A failure to verify widens the roots and tries once more ...
         widened = []

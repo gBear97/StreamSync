@@ -285,6 +285,72 @@ def check_in_process_hardening():
     print("hardening: displaced host, end_room cleanup, cache cap, MAX_CONNS, handshake timeout, limits")
 
 
+def check_viewer_cannot_drop_the_host(url):
+    """A viewer's message for the host is written out again by the relay,
+    with every character outside ASCII as an escape: a frame the relay took
+    could leave it three times the size, over what the host's end reads -
+    which then closed its own connection (1009). One message from any
+    viewer put the host off the relay. Such a frame is not passed on now,
+    and the host's end reads frames that large from a relay that does."""
+    import queue
+    import threading
+    import session
+    from websockets.sync.server import serve
+
+    hin, vin = queue.Queue(), queue.Queue()
+    host = session.Link(url, hin)
+    host.send({"type": "create", "password": None, "meta": {}})
+    code = hin.get(timeout=5)["code"]
+    viewer = session.Link(url, vin)
+    viewer.send({"type": "join", "code": code, "password": None})
+    while vin.get(timeout=5).get("type") != "joined":
+        pass
+    while hin.get(timeout=5).get("type") != "viewers":
+        pass
+    big = json.dumps({"type": "verified", "ok": True, "note": "\u00e9" * 200000},
+                     ensure_ascii=False)
+    assert relay_server.MAX_VIEWER_MSG < len(big.encode()) < relay_server.MAX_MSG
+    assert len(json.dumps(json.loads(big))) > session.MAX_MSG     # as the relay would write it
+    viewer.ws.send(big)
+    viewer.send({"type": "verified", "ok": True, "offset": 0.25})
+    got = hin.get(timeout=5)
+    assert got == {"type": "verified", "ok": True, "offset": 0.25, "viewers": 1}, \
+        {k: (v if len(str(v)) < 60 else "...") for k, v in got.items()}
+    assert host.alive and viewer.alive
+    host.send({"type": "end"})
+    host.close()
+    viewer.close()
+
+    # a relay that does pass such a frame on (every one before this): read, not fatal
+    frames = [json.dumps({"type": "verified", "note": "\u00e9" * 200000}),
+              json.dumps({"type": "after"}),
+              json.dumps({"type": "huge", "note": "x" * session.MAX_FRAME}),
+              json.dumps({"type": "never"})]
+    assert session.MAX_MSG < len(frames[0]) < session.MAX_FRAME
+
+    def old_relay(ws):
+        try:
+            for frame in frames:
+                ws.send(frame)
+            ws.recv()
+        except Exception:
+            pass
+
+    with serve(old_relay, "127.0.0.1", 0) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            inbox = queue.Queue()
+            link = session.Link(f"ws://127.0.0.1:{server.socket.getsockname()[1]}", inbox)
+            seen = [inbox.get(timeout=5)["type"] for _ in range(3)]
+            # ...but not without limit: a frame over MAX_FRAME still ends the connection
+            assert seen == ["verified", "after", "_closed"], seen
+            link.close()
+        finally:
+            server.shutdown()
+    print("a viewer's oversized message: not passed to the host, and the host's end reads "
+          "what an older relay passes on")
+
+
 def main():
     check_cache_keys()
     check_code_alphabet()
@@ -295,6 +361,7 @@ def main():
                               "--port", str(port), "--host-grace", "2"])
     try:
         wait_for_relay(port, proc=relay)
+        check_viewer_cannot_drop_the_host(url)
 
         host = connect(url)
         send(host, {"type": "create", "password": "swordfish",

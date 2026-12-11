@@ -31,6 +31,9 @@ import time
 import websockets
 
 MAX_MSG = 512 * 1024          # largest single frame (film fingerprint chunk)
+MAX_VIEWER_MSG = 4096         # ...and the largest a viewer has for the host (a verification
+                              # result is a few dozen bytes): it is written out again for the
+                              # host, and can leave up to three times the size it came in at
 MAX_VIEWERS = 5000
 MAX_ROOMS = 10000
 MAX_CONNS = 2000              # server-wide active connection cap
@@ -304,7 +307,7 @@ async def handle(ws, grace=HOST_GRACE, state=None,
                 if state.rooms.get(room.code) is not room:
                     break
                 # viewer -> host only (verification results, hellos)
-                if t in ("verified", "hello"):
+                if t in ("verified", "hello") and raw_size <= MAX_VIEWER_MSG:
                     await send(room.host, msg | {"viewers": len(room.viewers)})
     finally:
         state.conns -= 1

@@ -66,6 +66,13 @@ DRIFT_TOLERANCE = 0.35
 RECONNECT_FOR = 60.0        # keep retrying a dropped relay this long
 FP_CHUNK_WORDS = 16384      # film fingerprint chunk size (32 KB each)
 MAX_MSG = 512 * 1024        # largest single frame (matches relay_server.MAX_MSG)
+# ...and the largest this end reads. A relay takes frames of up to MAX_MSG
+# and writes some of them out again itself - a viewer's answer for the
+# host, the session's details for a viewer - with every character outside
+# ASCII as an escape, which can be three times the size. An end that read
+# no more than MAX_MSG closed its own connection on such a frame (1009):
+# any viewer could put the host off the relay with one message.
+MAX_FRAME = 4 * MAX_MSG
 MAX_FP_CHUNKS = 256         # matches relay_server.MAX_FP_CHUNKS
 MAX_DEFAULT_DELAY = 300.0   # generous cap on host stream-delay hints (s)
 MAX_VOICE_BLOCKS = 1000     # 240 s at 4 s/block is ~60 blocks
@@ -418,9 +425,9 @@ def _open(url):
     # websockets 17.1 deprecates a bare connect() and older versions lack
     # its legacy=True alternative.
     if urlsplit(url).scheme != "wss":
-        return connect(url, max_size=MAX_MSG, open_timeout=10).__enter__()
+        return connect(url, max_size=MAX_FRAME, open_timeout=10).__enter__()
     return netcerts.verified(
-        lambda ctx: connect(url, max_size=MAX_MSG, open_timeout=10,
+        lambda ctx: connect(url, max_size=MAX_FRAME, open_timeout=10,
                             ssl=ctx).__enter__())
 
 
