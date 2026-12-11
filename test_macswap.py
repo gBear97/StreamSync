@@ -1515,6 +1515,32 @@ def test_repay_fullscreen_clears_debt_after_external_switch():
     print("fullscreen: _repay_fullscreen clears debt even when external player is active")
 
 
+def test_a_copy_run_from_its_download_says_to_move_it():
+    """Opened from where it was downloaded, the app runs from a read-only
+    copy macOS makes of it: it cannot replace itself, and says to move it -
+    not that it runs from source, nor a copy command's error after the
+    download."""
+    real_exe, real_path = platform_mac.sys.executable, platform_mac.updater.installed_app_path
+    moved = ("/private/var/folders/ab/T/AppTranslocation/0F1E-2D3C/d/StreamSync.app"
+             "/Contents/MacOS/StreamSync")
+    try:
+        platform_mac.updater.installed_app_path = lambda: "/Applications/StreamSync.app"
+        app, mac = make()
+        assert app._installed_target() == "/Applications/StreamSync.app"
+        assert "source" in app.UPDATE_UNAVAILABLE
+        platform_mac.sys.executable = moved
+        assert platform_mac._translocated()
+        # whatever the updater makes of the path: nothing is installed beside a read-only copy
+        platform_mac.updater.installed_app_path = lambda: moved.split("/Contents/")[0]
+        app, mac = make()
+        assert app._installed_target() is None
+        assert "Applications" in app.UPDATE_UNAVAILABLE and "source" not in app.UPDATE_UNAVAILABLE
+        assert "source" in platform_mac.Adapter.UPDATE_UNAVAILABLE      # the class's own is untouched
+    finally:
+        platform_mac.sys.executable, platform_mac.updater.installed_app_path = real_exe, real_path
+    print("update: a copy macOS runs from its download says to move it to Applications")
+
+
 def main():
     tests = (
         test_fullscreen_goes_through_the_film_window,
@@ -1547,6 +1573,7 @@ def main():
         test_swap_disabled_while_paused_still_unwinds,
         test_green_button_fullscreen_swap_round_trip,
         test_repay_fullscreen_clears_debt_after_external_switch,
+        test_a_copy_run_from_its_download_says_to_move_it,
     )
     try:
         for fn in tests:

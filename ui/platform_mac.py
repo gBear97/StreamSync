@@ -35,6 +35,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
@@ -65,6 +66,12 @@ FULLSCREEN_RETRY = 0.25
 FULLSCREEN_SETTLE = 3.0
 
 
+def _translocated(exe=None):
+    """Whether macOS is running the app from a read-only copy of its own
+    (see UPDATE_UNAVAILABLE_MOVED)."""
+    return "/AppTranslocation/" in os.path.abspath(exe or sys.executable)
+
+
 class Adapter(adapter.PlatformAdapter):
     NAME = "mac"
     # The film window's mouse controls and the fullscreen bar, as on
@@ -91,6 +98,14 @@ class Adapter(adapter.PlatformAdapter):
     DEFAULT_DEVICE_NOTE = "automatic"
     UPDATE_UNAVAILABLE = ("This copy is running from source, so it can't replace itself - "
                           "git pull instead.")
+    # ...or it is the app, opened from where it was downloaded: macOS runs
+    # that from a read-only copy of its own (App Translocation). Told to
+    # git pull, or left to try and fail on a copy command's error, nobody
+    # could tell that moving the app is all it takes.
+    UPDATE_UNAVAILABLE_MOVED = ("macOS is running this copy from a read-only place, as it "
+                                "does for an app opened where it was downloaded, so it "
+                                "can't replace itself. Move StreamSync to the Applications "
+                                "folder and open it from there.")
 
     # --- process and windows ----------------------------------------------
 
@@ -99,6 +114,8 @@ class Adapter(adapter.PlatformAdapter):
         pass
 
     def _init_platform(self):
+        if _translocated():
+            self.UPDATE_UNAVAILABLE = self.UPDATE_UNAVAILABLE_MOVED
         self._swap_target = False    # what the last dispatched swap aims at
                                      # (after a failure, what is on screen)
         self._swap_seq = 0
@@ -554,6 +571,8 @@ class Adapter(adapter.PlatformAdapter):
     # --- seam 4: installing an update (worker thread) ---------------------------
 
     def _installed_target(self):
+        if _translocated():
+            return None              # read-only: nothing can be put beside it
         return updater.installed_app_path()
 
     def _install_update(self, path, target, say):
