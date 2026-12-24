@@ -661,7 +661,8 @@ def fs_bar(root, a):
         pump(root)
         assert a.syncs[-1] == want, a.syncs
         assert resync.cget("state") == full.cget("state") == "disabled"
-        assert a.sync_btn.cget("state") == "disabled"
+        assert a.resync_btn.cget("state") == "disabled"
+        assert a.sync_btn.cget("state") == "normal"      # it is Stop meanwhile
         assert btn.cget("text") == "Resyncing..."
         a._set_status("Listening to the stream (12 s)...")
         assert a._fs_status.cget("text") == \
@@ -1158,7 +1159,7 @@ def sync_args(root):
 
     from ui import shell, widgets
 
-    calls = []
+    calls, stop = [], []
 
     def rec(kind):
         return lambda hint, mute=True: calls.append((kind, hint, mute)) or True
@@ -1173,7 +1174,8 @@ def sync_args(root):
         _fs_resync=widgets.FlatButton(root, "Resync here"),
         _fs_full=widgets.FlatButton(root, "Resync (full)"),
         _ready=lambda: True, _sync_state="none",
-        _show_sync_state=lambda *a: "", _drop_lock=lambda: None)
+        _show_sync_state=lambda *a: "", _show_stop=stop.append,
+        _drop_lock=lambda: None)
     s._set_busy = lambda on: shell.Shell._set_busy(s, on)
     for kw in ({}, {"resync": True}, {"whole": True}):
         assert shell.Shell._sync(s, **kw) is True
@@ -1182,9 +1184,11 @@ def sync_args(root):
                      ("resync", "1:05:00", False),
                      ("sync", "", False)], calls
     # a started sync locks every button that starts one, the fullscreen
-    # bar's included; while one runs, another starts nothing
-    for b in (s.sync_btn, s.resync_btn, s._fs_resync, s._fs_full):
+    # bar's included - but the main one, which is Stop meanwhile; while
+    # one runs, another starts nothing
+    for b in (s.resync_btn, s._fs_resync, s._fs_full):
         assert b.cget("state") == "disabled", b.cget("text")
+    assert s.sync_btn.cget("state") == "normal" and stop == [True] * 3, stop
     s.ctl.busy = True
     assert shell.Shell._sync(s) is False and len(calls) == 3, calls
     print("resync (full) searches the whole film even with a hint set; "
