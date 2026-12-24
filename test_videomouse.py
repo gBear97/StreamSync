@@ -653,11 +653,13 @@ def fs_bar(root, a):
         pump(root, 0.8)
         assert shown(a)
         a.ctl.busy = False
+        done = time.monotonic()
         a._fs_sync_done()
         assert resync.cget("state") == full.cget("state") == "normal"
         assert btn.cget("text") == label
         pump(root, 0.2)
-        assert shown(a)
+        # (a machine that stood still for the bar's whole rest has seen it go)
+        assert shown(a) or time.monotonic() - done >= a.FS_BAR_IDLE
         pump(root, 0.6)
         assert not shown(a)
     assert a.syncs == [("resync", "1:05:00"), ("sync", "")], a.syncs

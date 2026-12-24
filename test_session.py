@@ -324,9 +324,11 @@ def check_unit_regressions():
 
             def record_stamped(self, numframes):
                 # dated by the device: by arrival, a busy computer's late
-                # blocks were a gap in the recording
-                time.sleep(0.005)
+                # blocks were a gap in the recording. And four times as fast
+                # as it plays, by the clock: a sleep of 5 ms a block can take
+                # 40 on a Mac, and was then slower than it plays
                 self.n += numframes
+                time.sleep(max(0.0, self.t0 + self.n / (4.0 * SR) - time.perf_counter()))
                 hiss = 0.001 * rng.standard_normal(numframes).astype(np.float32)
                 return hiss, self.t0 + self.n / SR
 
