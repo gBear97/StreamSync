@@ -2122,21 +2122,14 @@ def external_loop():
     p._trim = lambda job: passes.append(job) or real(job)
     try:
         for T in (200.0, 300.0):
-            for again in (True, True, False):
-                c, passes[:], vlc.sent[:] = time.perf_counter(), [], []
-                p.sync_seek(T, c, 0.0)
-                wait_done(p, timeout=40)
-                took = time.perf_counter() - c
-                err = off_line(vlc, (T, c))
-                print(f"external VLC synced: off by {err:+.0f} ms after {took:.1f} s, "
-                      f"{len(passes)} trims")
-                assert abs(err) < 60, (err, vlc.sent)
-                # (a machine that stands still at the wrong moment can cost one
-                # more: then once more. A player chasing its noise takes four
-                # every time.)
-                if len(passes) <= 2 or not again:
-                    break
-            assert len(passes) <= 2, (len(passes), vlc.sent)
+            c, passes[:], vlc.sent[:] = time.perf_counter(), [], []
+            p.sync_seek(T, c, 0.0)
+            wait_done(p, timeout=40)
+            took = time.perf_counter() - c
+            err = off_line(vlc, (T, c))
+            print(f"external VLC synced: off by {err:+.0f} ms after {took:.1f} s, "
+                  f"{len(passes)} trims")
+            assert abs(err) < 60 and len(passes) <= 2, (err, len(passes), vlc.sent)
         p.nudge(0.1)
         wait_done(p, timeout=30)
         err = off_line(vlc, (T + 0.1, c))
@@ -2198,6 +2191,46 @@ def external_first_seek():
             time.sleep(0.2)
             assert [cmd for cmd, _ in vlc.sent[n:]] == ["seek"], vlc.sent[n:]
             p._cancel()
+    finally:
+        p.stop()
+
+
+def external_old_answer():
+    """An answer with the film's old place, come while a seek is sent or after
+    it: not taken for the target's echo, which was counted in its stead and
+    put the clock 0.1 s ahead."""
+    p, vlc = external()
+    send, trim, passes = p._cmd, p._trim, []
+    p._trim = lambda job: passes.append(job) or trim(job)
+
+    def cmd(command, *a, **k):
+        asked = time.perf_counter()
+        if command == "seek":
+            p._clk.observe(vlc.truth() - 0.1, asked, asked)
+        got = send(command, *a, **k)
+        if command == "seek":
+            late.append((vlc.pos - 20.0, asked))
+        return got
+
+    def reset(*a, **k):
+        clear(*a, **k)
+        if late and "after" in k:
+            pos, asked = late.pop()
+            assert p._clk.observe(pos, time.perf_counter(), asked) is False
+            assert p._clk.count() == 0
+
+    late, clear = [], p._clk.reset
+    p._cmd, p._clk.reset = cmd, reset
+    try:
+        time.sleep(0.6)
+        for T in (200.0, 300.0, 100.0):
+            c, passes[:] = time.perf_counter(), []
+            p.sync_seek(T, c, 0.0)
+            wait_done(p, timeout=40)
+            err, took = off_line(vlc, (T, c)), time.perf_counter() - c
+            assert abs(err) < 60 and len(passes) <= 1, (err, len(passes), took)
+        print(f"external VLC: an old place heard around a seek does not count; "
+              f"off by {err:+.0f} ms after {took:.1f} s")
     finally:
         p.stop()
 
@@ -2427,6 +2460,7 @@ def main():
     nudges_at_once()
     busy_program()
     external_first_seek()
+    external_old_answer()
     external_left_right()
 
     # 12. regression tests (A1, A2, S6, edge cases)

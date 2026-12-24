@@ -200,6 +200,7 @@ class PlaybackClock:
         self._obs = []
         self._ignore = None
         self._skip = 0
+        self._after = float("-inf")
         self._odd = 0               # events not advancing, running
         self.rate = 1.0
         self._tally = self._no_events()
@@ -208,14 +209,18 @@ class PlaybackClock:
     def _no_events():
         return {"events": 0, "repeats": 0, "behind": 0, "cleared": 0, "worst": 0.0}
 
-    def reset(self, ignore=None, rate=None, skip=0):
+    def reset(self, ignore=None, rate=None, skip=0, after=None):
         """Forget what was observed. `ignore` drops the one report equal to
         a seek's target; `skip` drops the next n reports, for sources that
-        echo a target without saying exactly what it was."""
+        echo a target without saying exactly what it was. Reports asked for
+        before `after` are of before it, and are no reports: not dropped in
+        the place of one that `skip` is for."""
         with self._lock:
             self._obs = []
             self._ignore = ignore
             self._skip = skip
+            if after is not None:
+                self._after = after
             self._odd = 0
             if rate is not None:
                 self.rate = rate
@@ -223,8 +228,12 @@ class PlaybackClock:
     def _estimate(self, at):
         return max(p - self.rate * t for t, p in self._obs) + self.rate * at
 
-    def observe(self, pos, at):
+    def observe(self, pos, at, asked=None):
+        """Playback was seen at `pos` at `at`; `asked`: when it was asked for,
+        by a source that has to ask. False if that was too early to count."""
         with self._lock:
+            if asked is not None and asked < self._after:
+                return False
             if self._ignore is not None and abs(pos - self._ignore) < 0.002:
                 self._ignore = None
                 return
@@ -1592,8 +1601,9 @@ class ExternalPlayer(_ClosedLoop):
                         # but an answer that took long was not read long ago:
                         # dated so, one of 150 ms would put the clock 65 ms
                         # ahead for as long as it is remembered
-                        self._clk.observe(pos, max((before + after) / 2,
-                                                   after - EXT_ANSWER))
+                        at = max((before + after) / 2, after - EXT_ANSWER)
+                        if self._clk.observe(pos, at, asked=before) is False:
+                            pos = None      # of before a seek: the next is news
                     last = pos
                 elif after - self._heard[1] > EXT_STATUS_STALE:
                     # not known to be playing any more, so its clock is not
@@ -1726,12 +1736,21 @@ class ExternalPlayer(_ClosedLoop):
                 if not self._current(job):
                     return None
                 line, self._run, self._seek_due = self._line, None, False
-            self._clk.reset(skip=1)      # the status echoes the target first
-            try:
-                self._cmd("seek", str(int(max(0, n))))
-            except Exception:
-                pass
+            self._send_seek(int(max(0, n)))
         return line
+
+    def _send_seek(self, second):
+        """VLC sent to a whole second. Its status then gives the target first,
+        before playback has moved: that report is dropped. One of the old place,
+        asked for before the seek was answered, used to be dropped in its stead
+        - and the clock was then ahead by as long as the seek took to play on,
+        0.1 s: a sync ended that far off, or took 14 s for 6."""
+        self._clk.reset(skip=1)
+        try:
+            self._cmd("seek", str(second))
+        except Exception:
+            pass
+        self._clk.reset(skip=1, after=time.perf_counter())
 
     def _set_rate(self, rate):
         self._clk.reset(rate=rate)
@@ -1763,11 +1782,7 @@ class ExternalPlayer(_ClosedLoop):
     def seek(self, seconds):
         with self._rate_lock:           # nothing of a goto's can land after it
             self._cancel()
-            self._clk.reset(skip=1)
-            try:
-                self._cmd("seek", str(max(0, int(round(seconds)))))
-            except Exception:
-                pass
+            self._send_seek(max(0, int(round(seconds))))
 
     def time(self):
         if self._playing:
