@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import wave
 
 import numpy as np
@@ -33,6 +34,7 @@ import imageio_ffmpeg
 import audio_capture
 import audio_matcher
 import fingerprint
+import hosting
 import matcher
 import session
 import test_fingerprint
@@ -100,6 +102,9 @@ class Player:
     def clock(self):
         now = time.perf_counter()
         return None if not self.playing else (self.pos_at(now), now)
+
+    def heading(self, at):
+        return None             # it gets where it is told at once
 
     def is_playing(self):
         return self.playing
@@ -306,6 +311,7 @@ def check_unit_regressions():
     try:
         sent_voice = []
         sent_ev = threading.Event()
+        rng = np.random.default_rng(3)
 
         class FastDevice:
             def __enter__(self):
@@ -316,13 +322,15 @@ def check_unit_regressions():
             def __exit__(self, *a):
                 return False
 
-            def record(self, numframes):
-                # four times as fast as it plays, by the clock: a sleep of
-                # 5 ms a block can take 40 on a Mac, and was then slower than
-                # it plays, which is a recording with gaps
+            def record_stamped(self, numframes):
+                # dated by the device: by arrival, a busy computer's late
+                # blocks were a gap in the recording. And four times as fast
+                # as it plays, by the clock: a sleep of 5 ms a block can take
+                # 40 on a Mac, and was then slower than it plays
                 self.n += numframes
                 time.sleep(max(0.0, self.t0 + self.n / (4.0 * SR) - time.perf_counter()))
-                return np.zeros(numframes, np.float32)
+                hiss = 0.001 * rng.standard_normal(numframes).astype(np.float32)
+                return hiss, self.t0 + self.n / SR
 
         pre_mon = real_mon("mic", None, sr=SR, keep=30,
                            source=lambda: (FastDevice(), None))
@@ -344,8 +352,13 @@ def check_unit_regressions():
         try:
             vh = session.HostSession("ws://unused", "film.m4a", queue.Queue())
             vh.clock = LocalClock()
+            stamped = []            # each block's t0, and the clock as it came
             def fake_send(obj):
                 sent_voice.append(obj)
+                stamped.append((obj["t0"], vh.clock.utc()))
+                if len(sent_voice) == 1:
+                    vh.clock.offset += 900.0        # the clock is put right
+                    return
                 sent_ev.set()
                 vh.stop_flag.set()
             vh._send = fake_send
@@ -355,6 +368,13 @@ def check_unit_regressions():
             vh.stop()
             th.join(2.0)
             assert waited_for and waited_for[0] > 0, f"wait_for got {waited_for} instead of mark > 0"
+            # the microphone heard its own hiss: that goes out as nothing heard
+            words = np.concatenate([session._unb64(m["data"]) for m in sent_voice])
+            assert len(words) == 4 and not words.any(), words
+            # and a clock stepped 15 minutes does not have 15 minutes of
+            # voice made up for it, out of what the monitor still holds
+            for t0, utc in stamped:
+                assert abs(utc - t0) < 10.0, stamped
         finally:
             session.VOICE_CHUNK = real_vc
     finally:
@@ -428,6 +448,107 @@ def check_unit_regressions():
         session._connect = real_conn
         session.audio_capture.AudioMonitor = real_mon2
     print("HostSession._run: ignores malformed viewers message")
+    check_viewer_news_is_paced(SpyLink)
+    check_relay_date()
+    check_no_internet_time()
+
+
+def check_viewer_news_is_paced(SpyLink):
+    """A relay from before viewers were held to one verdict passes on all a
+    viewer sends: one put 6,700 lines a second into the window's queue. The
+    host says the latest, once a second."""
+    real = fingerprint.fingerprint_file, audio_matcher.probe, session._connect, \
+        session.audio_capture.AudioMonitor
+    try:
+        fingerprint.fingerprint_file = lambda path: np.array([1, 2, 3, 4], np.uint16)
+        audio_matcher.probe = lambda path: (100.0, 24.0)
+        session._connect = lambda *a, **kw: (SpyLink(), {
+            "type": "created", "code": "ABCD-EFGH", "token": "t"})
+
+        def no_mic(*a, **kw):
+            raise RuntimeError("no microphone in this test")
+        session.audio_capture.AudioMonitor = no_mic
+        q = queue.Queue()
+        h = session.HostSession("ws://unused", "film.m4a", q, position_source=lambda: (0.0, False))
+        h.clock = LocalClock()
+        h._voice_loop = lambda: None
+        t0 = time.monotonic()
+        threading.Thread(target=h._run, daemon=True).start()
+        for i in range(20000):
+            h.inbox.put({"type": "verified", "ok": False, "viewers": 3})
+        h.inbox.put({"type": "viewers", "n": 7})
+        wait(lambda: any("7 viewer(s)" in m for m in drain(q)), 20, "the last of the news")
+        lines = [m for m in drain(q) if "iewer" in m and "Waiting" not in m]
+        assert len(lines) <= 2 + (time.monotonic() - t0) / session.VIEWER_LINE_EVERY, len(lines)
+        assert h.viewers == 7
+        h.stop()
+        print(f"host: 20,001 messages from viewers, {len(lines)} lines for the window")
+    finally:
+        (fingerprint.fingerprint_file, audio_matcher.probe, session._connect,
+         session.audio_capture.AudioMonitor) = real
+
+
+def check_relay_date():
+    """The relay's Date is whole seconds, cut short, so on average half a
+    second behind; it was made somewhere between asking and being answered."""
+    date = types.SimpleNamespace(response=types.SimpleNamespace(
+        headers={"Date": "Wed, 23 Dec 2026 10:00:00 GMT"}))
+    offset, give = session._dated(date, 100.0, 100.4)
+    assert abs(offset + 100.2 - (1798020000 + 0.5)) < 1e-6, offset + 100.2
+    assert abs(give - 0.7) < 1e-9, give
+    for bad in ({}, {"Date": "yesterday"}):
+        date.response.headers = bad
+        assert session._dated(date, 100.0, 100.4) is None, bad
+
+
+def check_no_internet_time():
+    """Where UDP port 123 is blocked there was no party at all. The relay's
+    answer to the websocket's opening carries the time, on every relay
+    released, and both ends go by it."""
+    def blocked(server):
+        raise OSError("blocked")
+
+    real = fingerprint.fingerprint_file, audio_matcher.probe, session.diagnostics.log
+    relay = hosting.LocalRelay()
+    host = viewer = None
+    logged = []
+    try:
+        session.diagnostics.log = lambda message, echo=True: logged.append(message)
+        fingerprint.fingerprint_file = lambda path: np.array([1, 2, 3, 4], np.uint16)
+        audio_matcher.probe = lambda path: (100.0, 24.0)
+        url = f"ws://127.0.0.1:{relay.start()}"
+        hq, vq = queue.Queue(), queue.Queue()
+        host = session.HostSession(url, "film.m4a", hq, position_source=lambda: (0.0, False))
+        host.clock = session.SharedClock(query=blocked)
+        host._voice_loop = lambda: None
+        host.start()
+        wait(lambda: any("Session live" in m for m in drain(hq)), 20, "the room")
+        viewer = session.ViewerSession(url, host.code, "film.m4a", Player(), vq)
+        viewer.clock = session.SharedClock(query=blocked)
+        viewer.start()
+        wait(lambda: any("Waiting for session data" in m for m in drain(vq)), 20, "the join")
+        for who, q in ((host, hq), (viewer, vq)):
+            off = who.clock.utc() - time.time()
+            assert who.clock.synced and abs(off) < 0.5 + who.clock.uncertainty, off
+            assert any("UDP port 123" in m and "relay's clock" in m for m in drain(q)), drain(q)
+
+        # a relay that gives no time: what is wrong is said, not "Host session error"
+        real_dated, session._dated = session._dated, lambda *a: None
+        try:
+            v2 = session.ViewerSession(url, host.code, "film.m4a", Player(), queue.Queue())
+            v2.clock = session.SharedClock(query=blocked)
+            v2._run()
+            assert "UDP port 123" in v2.last_said, v2.last_said
+            assert len(logged) == 2 and "relay's clock" in logged[0], logged
+        finally:
+            session._dated = real_dated
+        print("no internet time: host and viewer go by the relay's clock, and say so")
+    finally:
+        for s in (viewer, host):
+            if s is not None:
+                s.stop()
+        relay.stop()
+        fingerprint.fingerprint_file, audio_matcher.probe, session.diagnostics.log = real
 
 
 def main():
@@ -557,7 +678,7 @@ _seen = {}
 
 def drain(q):
     """All session messages so far on q (kept, so repeated waits see them)."""
-    seen = _seen.setdefault(id(q), [])
+    seen = _seen.setdefault(q, [])      # (q itself: a new one can get an old one's id)
     while not q.empty():
         kind, *payload = q.get()
         if kind == "session":
