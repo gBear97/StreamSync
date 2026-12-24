@@ -6,12 +6,15 @@ ground truth read off the displayed frames):
   stale; the change event is occasionally delivered 50-150 ms late;
 - set_time() echoes its target at once, then playback stalls for a while
   before it restarts - an amount that varies per seek - unless paused;
-- set_rate() takes effect about 1 s late, and so does going back to 1x.
+- set_rate() cuts the rate to a whole number of 1000ths of its inverse,
+  and its own clock is on the new line at once - but the picture follows
+  0.95 s later, all in one jump of the change times that;
+- a drive that stops answering freezes playback, which then goes on from
+  there, behind.
 
-On real libvlc the same code measured: sync error 5-9 ms median (was
-82-179 ms), position estimate within 1 ms, +0.1 s nudge nets +96 ms (a
-seek-based nudge netted about -170 ms). This test holds the logic to
-that without needing VLC installed.
+On real libvlc the same code measured: sync error 0.5 ms sd, 1.2 worst (62
+syncs); nudges within 2 ms, none with a step in the picture over 15 ms.
+This test holds the logic to that without needing VLC installed.
 
 It also pins what loading a film sends each player - external VLC's HTTP
 commands and command line, the embedded player's drawable and input
@@ -26,6 +29,7 @@ at its start for a host - over a fake of libvlc 3's first play, and on
 real libvlc where VLC is installed (Windows CI, a Mac with VLC.app).
 """
 
+import ctypes
 import http.server
 import json
 import os
@@ -40,17 +44,26 @@ import threading
 import time
 import types
 
+import diagnostics
 import players
+
+logged = []                # what the player wrote to the log: main() catches it
 
 REAL_VLC = players.vlc     # the tests below put a fake in its place
 
 
-class FakeMP:
-    """libvlc's media player as measured, on the real clock."""
+PICTURE_LATE = 0.95        # the picture shows a rate change this much later
 
-    def __init__(self, stall=0.3, seed=1):
+
+class FakeMP:
+    """libvlc's media player as measured, on the real clock. rate_late:
+    its clock takes a rate change so late too, for a build or a file that
+    does (none measured does)."""
+
+    def __init__(self, stall=0.3, seed=1, rate_late=0.0):
         self.rng = random.Random(seed)
         self.stall = stall
+        self.rate_late = rate_late
         self.lock = threading.Lock()
         # piecewise-linear truth: list of (perf, pos, rate) from that time on
         self.segments = [(time.perf_counter(), 0.0, 0.0)]
@@ -58,28 +71,44 @@ class FakeMP:
         self.callbacks = []
         self.last_report = 0
         self.rates = []            # (apply_at, rate)
+        self.asked, self.seeks = [], []        # set_rate's and set_time's (s)
         self.alive = True
         threading.Thread(target=self._ticker, daemon=True).start()
 
     # the truth ----------------------------------------------------------
+    def _segment(self, at):
+        """The one that holds at `at`, with the lock held."""
+        self._apply_rates(time.perf_counter())
+        return max((s for s in self.segments if s[0] <= at),
+                   key=lambda s: s[0], default=self.segments[0])
+
     def truth(self, at=None):
+        """Where playback is: the line its picture is on, or will be once
+        the last rate change shows."""
         at = time.perf_counter() if at is None else at
         with self.lock:
-            self._apply_rates(at)
-            seg = max((s for s in self.segments if s[0] <= at),
-                      key=lambda s: s[0], default=self.segments[0])
-        t0, p0, r = seg
+            t0, p0, r = self._segment(at)
+        return p0 + r * (at - t0)
+
+    def shown(self, at):
+        """The film time of the picture on screen, through rate changes: a
+        frame is given its time PICTURE_LATE ahead, by the rate of then."""
+        with self.lock:
+            t0, p0, r = self._segment(at - PICTURE_LATE)
         return p0 + r * (at - t0)
 
     def _apply_rates(self, at):
         for when, r in sorted(self.rates):
             if when <= at:
-                t0, p0, r0 = max(self.segments, key=lambda s: s[0])
-                if when >= t0:
-                    self.segments.append((when, p0 + r0 * (when - t0),
-                                          r if r0 else 0.0))
                 self.rates.remove((when, r))
                 self.rate_now = r
+                t0, p0, r0 = max((s for s in self.segments if s[0] <= when),
+                                 key=lambda s: s[0], default=self.segments[0])
+                # (a seek's or a stall's playing on, still to come, is at the new rate)
+                later = [(t, p, r if q else 0.0) for t, p, q in self.segments if t > when]
+                self.segments = [s for s in self.segments if s[0] <= when]
+                self.segments.append((when, p0 + r0 * (when - t0), r if r0 else 0.0))
+                self.segments += later
 
     def _set_segment(self, at, pos, rate):
         with self.lock:
@@ -127,6 +156,8 @@ class FakeMP:
 
     # the libvlc surface the player uses ----------------------------------
     def play(self):
+        if self.playing:
+            return                  # nothing at all, a seek's stall included
         now = time.perf_counter()
         self._set_segment(now, self.truth(now), self._rate())
         self.playing = True
@@ -150,10 +181,22 @@ class FakeMP:
             self.segments.append((now, ms / 1000.0, 0.0))          # frozen...
             if self.playing:                 # ...and a paused film stays so
                 self.segments.append((now + stall, ms / 1000.0, self._rate()))
+            self.seeks.append(ms / 1000.0)
 
     def set_rate(self, r):
+        self.asked.append(r)
+        real = 1000.0 / int(1000.0 / ctypes.c_float(r).value)
         with self.lock:
-            self.rates.append((time.perf_counter() + 1.0, r))       # ~1 s late
+            self.rates.append((time.perf_counter() + self.rate_late, real))
+
+    def hang(self, seconds):
+        """The drive does not answer for so long that playback runs dry:
+        `seconds` frozen, then on from there."""
+        now = time.perf_counter()
+        pos = self.truth(now)
+        with self.lock:
+            self.segments = [s for s in self.segments if s[0] < now]
+            self.segments += [(now, pos, 0.0), (now + seconds, pos, self._rate())]
 
     def set_pause(self, flag):
         now = time.perf_counter()
@@ -184,9 +227,9 @@ FAKE_VLC = types.SimpleNamespace(
                                 Playing="playing", Paused="paused"))
 
 
-def make(stall=0.3, seed=1):
+def make(stall=0.3, seed=1, rate_late=0.0):
     players.vlc = FAKE_VLC
-    mp = FakeMP(stall=stall, seed=seed)
+    mp = FakeMP(stall=stall, seed=seed, rate_late=rate_late)
     p = players.EmbeddedPlayer._around(None, mp)
     p.has_media = True
     mp.play()
@@ -560,8 +603,8 @@ def slow_start():
         # a sync hands its waiting() on to the start
         p = player(SlowMP(opens_after=0.0))
         seen = []
-        p.ensure_playing = lambda waiting=None: seen.append(waiting)
-        p.goto = lambda *a: None
+        p.ensure_playing = lambda waiting=None, epoch=None: seen.append(waiting)
+        p.goto = lambda *a, **kw: None
         cb = lambda: None
         p.sync_seek(10.0, time.perf_counter(), 0.0, waiting=cb)
         assert seen == [cb], seen
@@ -1079,6 +1122,70 @@ def rapid_small_nudges():
         mp.stop()
 
 
+def moved_only_as_it_was():
+    """epoch(): every move, pause, seek, toggle and load changes it, and a
+    move decided on an older one does nothing. ease(): a trim or nothing -
+    never a seek, never a start."""
+    p, mp = make(stall=0.1, seed=7)
+    seeks, real = [], mp.set_time
+
+    def set_time(ms):
+        seeks.append(ms)
+        real(ms)
+    mp.set_time = set_time
+    try:
+        # eased 40 ms on: by rate alone, within hundredths of its line all along
+        now = time.perf_counter()
+        before = mp.truth(now)
+        assert not p.easing()
+        assert p.ease(before + 0.04, now, p.epoch())
+        assert p.easing() and p.settling()
+        assert not p.ease(before + 0.08, now, p.epoch()), "a second move while one is running"
+        wait_done(p)
+        assert not p.easing()
+        time.sleep(0.3)
+        later = time.perf_counter()
+        net = mp.truth(later) - (before + (later - now))
+        assert abs(net - 0.04) < 0.012 and not seeks, (net, seeks)
+        # every way the film is moved changes the epoch, and voids what was decided before
+        pos = lambda: mp.truth()
+        seen = {p.epoch()}
+        for how in (lambda: p.goto(pos() + 1.0, time.perf_counter()), lambda: p.nudge(0.05),
+                    lambda: p.seek(30.0), p.pause, p.toggle_pause):
+            old = p.epoch()
+            how()
+            assert p.epoch() not in seen, "a move left the epoch as it was"
+            seen.add(p.epoch())
+            n = len(seeks)
+            assert not p.ease(pos(), time.perf_counter(), old)
+            assert not p.goto(pos() + 5.0, time.perf_counter(), epoch=old)
+            assert not p.sync_seek(pos() + 5.0, time.perf_counter(), 0.0, epoch=old)
+            assert len(seeks) == n, "a move decided on an old epoch was made"
+        # paused by hand while a decision was made: it is not started again...
+        old = p.epoch()
+        p.pause()
+        assert not p.sync_seek(60.0, time.perf_counter(), 0.0, epoch=old) and not mp.playing
+        assert not p.ease(pos(), time.perf_counter(), p.epoch()), "ease moved a paused film"
+        # ...not even paused between that check and the film's start
+        old, playing = p.epoch(), mp.is_playing
+        mp.play()
+
+        def pressed():
+            mp.is_playing = playing
+            p.pause()
+            return playing()
+        mp.is_playing = pressed
+        assert not p.sync_seek(60.0, time.perf_counter(), 0.0, epoch=old) and not mp.playing, \
+            "Space, pressed as the film was being moved, was undone"
+        # ...but a decision made since starts it, as a resume does
+        assert p.sync_seek(60.0, time.perf_counter(), 0.0, epoch=p.epoch()) and mp.playing
+        print(f"epoch: moves decided before a move, a pause or a toggle do nothing; eased 40 ms "
+              f"by rate alone ({net * 1000:+.0f} ms)")
+    finally:
+        p._cancel()
+        mp.stop()
+
+
 def cancel_and_rate_cleanup():
     """A2: concurrent _cancel() stops ExternalPlayer._seek_line promptly without
     raising or sending stale seeks; exceptions in _correct() always restore
@@ -1124,7 +1231,7 @@ def cancel_and_rate_cleanup():
             rates.append(r)
             real_set_rate(r)
 
-        def fail_wait(gen, seconds):
+        def fail_wait(job, seconds):
             raise RuntimeError("injected error mid-trim")
 
         mp.set_rate = track_rate
@@ -1376,7 +1483,783 @@ def player_edge_cases():
         else:
             sys.modules["matcher"] = saved[2]
 
+def off_line(mp, line):
+    """How far playback is from "T at time c, then 1x", in ms."""
+    now = time.perf_counter()
+    T, c = line
+    return 1000 * (mp.truth(now) - (T + now - c))
+
+
+def rate_steps():
+    """libvlc keeps a rate as int(1000/rate), from a float: every step the
+    loop asks for is the one it gets, and the one it reckons with."""
+    for n in range(900, 1101):
+        rate = players._vlc_rate(1000.0 / n - 1.0)
+        assert abs(rate - 1000.0 / n) < 1e-12, (n, rate)
+        asked = ctypes.c_float(float(f"{players._ask_rate(rate):.6f}")).value   # as HTTP sends it
+        assert int(1000.0 / asked) == n, (n, asked)
+    assert players._ask_rate(players._vlc_rate(0.0)) == 1.0
+    print("rates: each of libvlc's steps from 0.91x to 1.11x is asked for so that it is played")
+
+
+def trim_steps():
+    """A trim moves playback by what it was asked, and the picture never
+    jumps: a flat 5% showed as a 47 ms jump and 47 ms back. Errors to 150 ms,
+    each way, no seek; the clock can be read all along."""
+    p, mp = make(stall=0.1, seed=11)
+    try:
+        p.sync_seek(100.0, time.perf_counter(), 0.0)
+        wait_done(p)
+        seeks = len(mp.seeks)
+        for d in (0.05, -0.15, 0.02, 0.15):
+            line = p._line
+            began = time.perf_counter()
+            p.nudge(d)
+            unread = 0
+            while p.settling() and time.perf_counter() - began < 20:
+                unread += p.clock() is None
+                time.sleep(0.02)
+            took = time.perf_counter() - began
+            err = off_line(mp, (line[0] + d, line[1]))
+            time.sleep(0.2)
+            grid = [began + k / 24.0 for k in range(int((took + 0.1) * 24))]
+            line_of = [mp.shown(t) - t for t in grid]
+            steps = [abs(b - a) for a, b in zip(line_of, line_of[1:])]
+            print(f"nudge {1000 * d:+.0f} ms: off by {err:+.1f} ms after {took:.1f} s, largest "
+                  f"step in the picture {1000 * max(steps):.0f} ms")
+            assert abs(err) < 6, err                 # (events are up to 4 ms late here)
+            assert max(steps) < 0.03, max(steps)     # a frame is 42 ms
+            assert unread == 0, f"{unread} reads of clock() answered None in a trim"
+            assert not p._trimming and mp._rate() == 1.0, mp._rate()
+        assert len(mp.seeks) == seeks, "a nudge became a seek"
+
+        # a resume: readable from the second event on, not only once trimmed
+        p.pause()
+        time.sleep(0.3)
+        p._stall = 0.2                       # it is 0.1: something to trim
+        p.sync_seek(100.0, time.perf_counter(), 0.0)
+        began = time.perf_counter()
+        while p.clock() is None:
+            time.sleep(0.01)
+            assert time.perf_counter() - began < 5
+        took = time.perf_counter() - began
+        assert p.settling(), "settled before the clock could be read"
+        wait_done(p)
+        print(f"after a resume the clock is read in {took:.1f} s, settled in "
+              f"{time.perf_counter() - began:.1f} s")
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def rates_taken_late():
+    """Should libvlc's clock take rate changes a second late as well, a trim
+    is judged by what is seen after it, not by what was reckoned."""
+    p, mp = make(stall=0.1, seed=12, rate_late=1.0)
+    try:
+        c = time.perf_counter()
+        p.sync_seek(100.0, c, 0.0)
+        wait_done(p)
+        p.nudge(-0.1)
+        wait_done(p)
+        time.sleep(1.2)
+        err = off_line(mp, (99.9, c))
+        print(f"a clock that takes rates 1 s late: nudged -100 ms, off by {err:+.1f} ms")
+        assert abs(err) < 8 and mp._rate() == 1.0, (err, mp._rate())
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def line_moved():
+    """A goal a little way from the one being worked toward moves the line,
+    whatever the correction is doing: it used to be dropped while a sync
+    settled (the film left 41 ms off), and to be a seek during a trim."""
+    p, mp = make(stall=0.2, seed=13)
+    try:
+        for wait in (0.05, 0.6, 1.5):        # a seek stalling, a trim, a trim ending
+            p._stall = 0.15          # it is 0.16 to 0.24: a trim is always left to do
+            c, seeks = time.perf_counter(), len(mp.seeks)
+            p.sync_seek(200.0, c, 0.0)
+            time.sleep(wait)
+            before = p.epoch()
+            assert p.settling()
+            p.sync_seek(200.001, c, 0.0)             # the same, for all that matters
+            assert p.epoch() == before and p._line[0] - p._line[1] - (200.0 - c) < 1e-6
+            p.sync_seek(200.04, c, 0.0)
+            assert p.epoch() != before, "a moved line is a move: epoch() must say so"
+            head = p.heading(c + 1.0)
+            assert head is not None and abs(head - 201.04) < 1e-6, head
+            wait_done(p)
+            err = off_line(mp, (200.04, c))
+            print(f"synced 40 ms away {wait:.2f} s into a sync: off by {err:+.1f} ms, "
+                  f"{len(mp.seeks) - seeks} seek")
+            assert abs(err) < 7 and len(mp.seeks) == seeks + 1, (err, mp.seeks[seeks:])
+        # a host's nudge as a viewer's follow loop passes it on: many small
+        # moves, each while the last is still being made
+        c, seeks, T = time.perf_counter() - 5.0, len(mp.seeks), None
+        T = p._line[0] + (c - p._line[1])
+        for _ in range(8):
+            T += 0.03
+            p.sync_seek(T, c, 0.0)
+            time.sleep(0.25)
+        for d in (0.05, -0.02):
+            p.nudge(d)
+            T += d
+        # ...and the other way in mid-trim
+        time.sleep(0.4)
+        T -= 0.15
+        p.sync_seek(T, c, 0.0)
+        wait_done(p)
+        err = off_line(mp, (T, c))
+        print(f"eleven small moves during trims: off by {err:+.1f} ms, "
+              f"{len(mp.seeks) - seeks} seeks")
+        assert abs(err) < 7 and len(mp.seeks) == seeks, (err, mp.seeks[seeks:])
+        # a far one is a seek still
+        p.sync_seek(T + 60.0, c, 0.0)
+        assert len(mp.seeks) == seeks + 1 and not p._trimming
+        wait_done(p)
+        assert abs(off_line(mp, (T + 60.0, c))) < 7
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def held_on_its_line():
+    """Playback that a stalled drive leaves behind is brought back to the
+    line it was given: a trim, or a seek if it is far. A film
+    that is on its line is not touched."""
+    saved = players.HOLD_EVERY
+    players.HOLD_EVERY = 0.3
+    p, mp = make(stall=0.1, seed=14)
+    try:
+        c = time.perf_counter()
+        p.sync_seek(300.0, c, 0.0)
+        wait_done(p)
+        time.sleep(0.2)
+        asked, seeks, epoch = len(mp.asked), len(mp.seeks), p.epoch()
+        time.sleep(3.0)
+        assert not p.settling() and len(mp.asked) == asked and len(mp.seeks) == seeks, \
+            "a film on its line was moved"
+        for hang, seek in ((0.15, 0), (2.4, 1)):
+            seeks, said = len(mp.seeks), len(logged)
+            mp.hang(hang)
+            time.sleep(hang + 0.1)
+            behind = off_line(mp, (300.0, c))
+            began = time.perf_counter()
+            while abs(off_line(mp, (300.0, c))) > 7 or p.settling():
+                assert time.perf_counter() - began < 20, off_line(mp, (300.0, c))
+                time.sleep(0.05)
+            print(f"a drive that hangs: {behind:+.0f} ms, back on its line in "
+                  f"{time.perf_counter() - began:.1f} s, {len(mp.seeks) - seeks} seek")
+            assert behind < -1000 * hang + 10, behind
+            assert len(mp.seeks) == seeks + seek, mp.seeks[seeks:]
+            assert any("behind its line" in m for m in logged[said:]), logged[said:]
+            assert p.epoch() == epoch, "being brought back is not a move of the film"
+        # a line that ease() drew is held as well, and ease is not fought
+        time.sleep(0.5)
+        pos, at = p.clock()
+        assert p.ease(pos + 0.03, at, p.epoch()) and p.easing()
+        wait_done(p)
+        line = p._line
+        mp.hang(0.1)
+        time.sleep(0.3)
+        began = time.perf_counter()
+        while abs(off_line(mp, line)) > 7 or p.settling():
+            assert time.perf_counter() - began < 15, off_line(mp, line)
+            time.sleep(0.05)
+        assert p._line == line
+        print("a line drawn by ease() is held too")
+    finally:
+        players.HOLD_EVERY = saved
+        p._cancel()
+        mp.stop()
+
+
+def not_held():
+    """What must not be undone: the user's own seek and pause, a film that
+    has no line, one that is further off than any stall (a PC that slept)."""
+    saved = players.HOLD_EVERY
+    players.HOLD_EVERY = 0.2
+    p, mp = make(stall=0.1, seed=15)
+    try:
+        def quiet(what, seconds=2.0):
+            asked, seeks = len(mp.asked), len(mp.seeks)
+            time.sleep(seconds)
+            assert len(mp.asked) == asked and len(mp.seeks) == seeks and not p.settling(), \
+                (what, mp.asked[asked:], mp.seeks[seeks:])
+
+        mp.hang(0.3)                          # no line yet
+        quiet("a film with no line")
+        p.sync_seek(100.0, time.perf_counter(), 0.0)
+        wait_done(p)
+        p.seek(50.0)
+        quiet("the user's own seek")
+        assert abs(mp.truth() - 52.0) < 1.0, mp.truth()
+        p.sync_seek(100.0, time.perf_counter(), 0.0)
+        wait_done(p)
+        p.pause()
+        quiet("paused")
+        p.toggle_pause()
+        quiet("played on by the user")
+        p.sync_seek(100.0, time.perf_counter(), 0.0)
+        wait_done(p)
+        now = time.perf_counter()
+        mp._set_segment(now, mp.truth(now) - 60.0, 1.0)
+        quiet("a minute behind", 3.0)
+        assert p._line is None, "a line a minute away is still held"
+        print("left alone: no line, the user's seek, pause and play, a film a minute off")
+    finally:
+        players.HOLD_EVERY = saved
+        p._cancel()
+        mp.stop()
+
+
+def commands_in_order():
+    """A command of an old correction never lands after a new one. A seek
+    that had passed its check could be sent after pause_at's, and a trim
+    ending wiped the clock's filter for a new seek's echo."""
+    p, mp = make(stall=0.1, seed=16)
+    p.has_media = True
+    try:
+        # pause_at arrives with a goto's seek checked and not yet sent
+        entered, reset = threading.Event(), p._clk.reset
+
+        def slow_reset(*args, **kw):
+            if kw.get("ignore") and not entered.is_set():
+                entered.set()
+                time.sleep(0.3)
+            return reset(*args, **kw)
+
+        p._clk.reset = slow_reset
+        t = threading.Thread(target=p.goto, args=(500.0, time.perf_counter()))
+        t.start()
+        assert entered.wait(5)
+        p.pause_at(40.0)
+        t.join()
+        p._clk.reset = reset
+        time.sleep(0.3)
+        assert mp.seeks[-1] == 40.0 and not mp.playing and abs(mp.truth() - 40.0) < 0.01, \
+            (mp.seeks, mp.playing, mp.truth())
+
+        # a trim that ends as a new seek is made
+        p.toggle_pause()
+        time.sleep(0.8)
+        p.nudge(0.05)
+        old = p._job
+        p.seek(70.0)
+        p._clk.reset(ignore=70.0)
+        assert p._arrive(old) is False and p._trim(old) is False
+        assert p._clk._ignore == 70.0, "an old trim wiped a new seek's echo filter"
+        assert p._seek_line(0.1, old) is None and mp.seeks[-1] == 70.0
+        assert mp._rate() == 1.0, mp._rate()
+        print("in order: a pause_at during a goto's seek has the last word; an ended trim "
+              "touches nothing")
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def odd_events():
+    """Time events that do not advance: one alone is passed over, two
+    running or one far behind clear the history, and all are counted."""
+    clk = players.PlaybackClock()
+    at = 10.0
+
+    def feed(*steps):
+        """(seconds later, how far off the line)"""
+        nonlocal at
+        for dt, off in steps:
+            at += dt
+            clk.observe(100.0 + at + off, at)
+
+    feed((0.25, 0), (0.25, 0), (0.25, 0))
+    feed((0.001, -0.001))                    # said twice
+    assert clk.count() == 3
+    feed((0.25, -0.26))                      # an old one, late
+    assert clk.count() == 3 and abs(clk.position(at) - (100 + at)) < 1e-6
+    feed((0.25, 0), (0.05, -0.1), (0.2, 0))
+    assert clk.count() == 4 and abs(clk.position(at) - (100 + at)) < 1e-6
+    got = clk.tally()
+    assert (got["events"], got["repeats"], got["behind"], got["cleared"]) == (8, 1, 2, 0), got
+    assert 0.25 < got["worst"] < 0.27 and clk.tally()["events"] == 0, got
+    feed((0.25, -0.26), (0.25, -0.51))       # two running: it stands still
+    assert clk.count() == 1, clk.count()
+    feed((0.25, -0.51), (0.25, -0.51))
+    assert clk.count() == 3 and abs(clk.position(at) - (100 + at - 0.51)) < 1e-6
+    feed((0.25, -2.0))                       # one, but far behind
+    assert clk.count() == 1 and clk.tally()["cleared"] == 2
+
+    # as the player reports it
+    p, mp = make(stall=0.1, seed=17)
+    try:
+        while p.clock() is None:
+            time.sleep(0.05)
+        p.clock_notes()
+        assert p.clock_notes() == "", "nothing odd, yet a note"
+        mp._emit(mp.last_report)             # as read before
+        assert p.clock() is not None
+        p._clk.reset()
+        assert p.clock() is None
+        note = p.clock_notes()
+        assert "unreadable on 1 of 2 reads" in note, note
+        print(f"odd time events: tolerated and counted - {note!r}")
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def waking_drive():
+    """A sync ends on its line however its seeks stall. Four seeks, each
+    aimed by the last one's stall, once left the film 2 s ahead on a drive
+    waking up, and 0.6 s on a clip that needed no drive for it; the watch
+    took it for someone else's move and let it be."""
+    p, mp = make(stall=0.1, seed=18)
+    real, stalls = mp.set_time, []
+
+    def set_time(ms):
+        mp.stall = stalls.pop(0) if stalls else 0.1
+        real(ms)
+
+    mp.set_time = set_time
+    saved = players.SEEKS, players.HOLD_EVERY, players.HOLD_SEEK_EVERY
+    try:
+        stalls[:] = [1.3, 2.6, 3.4, 0.02]
+        c, said = time.perf_counter(), len(logged)
+        p.sync_seek(300.0, c, 0.0)
+        wait_done(p, timeout=40)
+        err = off_line(mp, (300.0, c))
+        print(f"a drive waking up: off by {err:+.1f} ms after {time.perf_counter() - c:.1f} s, "
+              f"{len(mp.seeks)} seeks")
+        assert abs(err) < 7 and p._line is not None, (err, mp.seeks)
+        assert not any("left there" in m for m in logged[said:]), logged[said:]
+        # out of seeks, and far ahead by the last one's doing: brought back
+        players.SEEKS, players.HOLD_EVERY, players.HOLD_SEEK_EVERY = 2, 0.2, 1.0
+        stalls[:] = [1.3, 0.02]
+        c = time.perf_counter()
+        p.sync_seek(400.0, c, 0.0)
+        wait_done(p)
+        left = off_line(mp, (400.0, c))
+        assert left > 500, f"the last seek was to land far ahead, not {left:+.0f} ms"
+        end = time.perf_counter() + 15
+        while abs(off_line(mp, (400.0, c))) > 7 or p.settling():
+            assert time.perf_counter() < end and p._line is not None, \
+                (off_line(mp, (400.0, c)), logged[said:])
+            time.sleep(0.05)
+        print(f"left {left:+.0f} ms off by its last seek: brought back "
+              f"{time.perf_counter() - c:.1f} s after the sync")
+    finally:
+        players.SEEKS, players.HOLD_EVERY, players.HOLD_SEEK_EVERY = saved
+        p._cancel()
+        mp.stop()
+
+
+def moved_as_a_trim_ends():
+    """The line moved while a trim's end is waited out: what was reckoned
+    through the trim is not gone by afterwards - clock() said that a film
+    2 s behind was on its line, for good - and the last pass counts too."""
+    saved = players.PASSES, players.HOLD_EVERY
+    p, mp = make(stall=0.1, seed=19)
+    real, moves = p._arrive, []
+
+    def keys():
+        while moves:
+            p.sync_seek(moves.pop(0), c, 0.0)
+
+    def arrive(job):
+        if moves:
+            threading.Timer(0.4, keys).start()
+        return real(job)
+
+    p._arrive = arrive
+    try:
+        c = time.perf_counter()
+        p.sync_seek(100.0, c, 0.0)
+        wait_done(p)
+        players.PASSES = 1
+        for what, d, then in (("there and back", 0.03, [100.05, 100.03]),
+                              ("on by 6 ms", 0.05, [100.086])):
+            moves[:], T = then, then[-1]
+            p.nudge(d)
+            wait_done(p)
+            time.sleep(0.3)
+            err = off_line(mp, (T, c))
+            print(f"the line moved as a trim ended, {what}: off by {err:+.1f} ms")
+            assert p._run is None, "still reckoning with no trim running"
+            assert abs(err) < 6 and abs(p._line[0] - p._line[1] - (T - c)) < 1e-6, err
+        # and one that hardly moves, while a trim has more to do than a new
+        # goal would be trimmed for, is no new start (a viewer's, each second)
+        n, now = len(mp.seeks), time.perf_counter()
+        assert p.ease(T + 0.4 + now - c, now, p.epoch())
+        time.sleep(0.4)
+        T += 0.405
+        p.sync_seek(T, c, 0.0)
+        wait_done(p)
+        assert len(mp.seeks) == n and abs(off_line(mp, (T, c))) < 6, (off_line(mp, (T, c)), mp.seeks)
+        players.PASSES, players.HOLD_EVERY = saved[0], 0.2
+        mp.hang(0.25)
+        time.sleep(0.8)
+        end = time.perf_counter() + 10
+        while abs(off_line(mp, (T, c))) > 7 or p.settling():
+            assert time.perf_counter() < end, off_line(mp, (T, c))
+            time.sleep(0.05)
+    finally:
+        players.PASSES, players.HOLD_EVERY = saved
+        p._cancel()
+        mp.stop()
+
+
+class LatePauseMP(FakeMP):
+    """is_playing() goes on saying so for a moment after a pause, and what
+    is sent meanwhile is carried out after it, in order."""
+    due = None
+
+    def _send(self, *command):
+        if self.due is None:
+            self.due = []
+            threading.Timer(0.02, self._take).start()
+        self.due.append(command)
+
+    def _take(self):
+        due, self.due = self.due, None
+        for do, *args in due:
+            do(*args)
+
+    def set_pause(self, flag):
+        self._send(super().set_pause, flag)
+
+    def play(self):
+        (self._send if self.due is not None else lambda f: f())(super().play)
+
+    def set_time(self, ms):
+        (self._send if self.due is not None else lambda f, a: f(a))(super().set_time, ms)
+
+
+def pause_and_sync():
+    """A sync just after a pause plays the film; a pause just after a sync
+    was decided on keeps it paused, down to the moment play() is sent."""
+    global FakeMP
+    plain, FakeMP = FakeMP, LatePauseMP
+    try:
+        p, mp = make(stall=0.1, seed=20)
+    finally:
+        FakeMP = plain
+    try:
+        p.pause()
+        assert mp.is_playing(), "the pause was to be still on its way"
+        c = time.perf_counter()
+        p.sync_seek(50.0, c, 0.0)
+        time.sleep(0.1)
+        assert mp.is_playing(), "a sync 0 ms after a pause left the film paused"
+        wait_done(p)
+        assert abs(off_line(mp, (50.0, c))) < 7
+
+        old, seeks = p.epoch(), len(mp.seeks)
+        p.nudge(0.02)
+        now = time.perf_counter()
+        assert not p.goto(80.0, now, epoch=old) and not p.sync_seek(80.0, now, 0.0, epoch=old)
+        assert not p.ease(mp.truth(now) + 0.05, now, old) and len(mp.seeks) == seeks, \
+            "a move decided on before the last one was made"
+
+        # Space, as ensure_playing has looked and is about to play
+        old, looked = p.epoch(), mp.is_playing
+
+        def is_playing():
+            mp.is_playing = looked
+            p.pause()
+            time.sleep(0.1)
+            return looked()
+
+        mp.is_playing = is_playing
+        assert not p.sync_seek(80.0, time.perf_counter(), 0.0, epoch=old)
+        time.sleep(0.2)
+        assert not mp.playing and len(mp.seeks) == seeks, "a film paused meanwhile was played"
+    finally:
+        p._cancel()
+        mp.stop()
+
+    # the same in VLC's window
+    p = players.ExternalPlayer(exe="vlc")
+    vlc = SteppedVLC(p)
+    old, status = p.epoch(), p._status
+
+    def paused_first():
+        p._status = status
+        p.pause()
+        return status()
+
+    p._status = paused_first
+    assert not p.sync_seek(80.0, time.perf_counter(), 0.0, epoch=old)
+    assert vlc.state == "paused" and not any(c == "pl_forceresume" for c, _ in vlc.sent), vlc.sent
+    print("a sync 0 ms after a pause plays the film; a pause 0 ms before play() is kept, "
+          "in both players")
+
+
+def nudges_at_once():
+    """Two nudges from two threads (a key, and a setting that moves the
+    film) both count: each took the same line as its base, and one was lost."""
+    p, mp = make(stall=0.1, seed=21)
+    try:
+        c = time.perf_counter()
+        p.sync_seek(100.0, c, 0.0)
+        wait_done(p)
+        goto = p.goto
+
+        def slow(*args, **kw):
+            time.sleep(0.05)
+            return goto(*args, **kw)
+
+        p.goto = slow
+        both = [threading.Thread(target=p.nudge, args=(d,)) for d in (0.03, -0.05)]
+        for t in both:
+            t.start()
+        for t in both:
+            t.join()
+        moved = p._line[0] - p._line[1] - (100.0 - c)
+        assert abs(moved + 0.02) < 1e-6, f"+30 and -50 ms at once moved the line {moved:+.3f} s"
+        wait_done(p)
+        print(f"nudged +30 and -50 ms at once: off by {off_line(mp, (99.98, c)):+.1f} ms")
+    finally:
+        p._cancel()
+        mp.stop()
+
+
+def busy_program():
+    """Threads of this program that compute hold up libvlc's time events,
+    and the film reads behind: not moved for it, as the watch's own naps run
+    as late. Further behind than HOLD_LATE it is the film, and is moved."""
+    saved = players.HOLD_EVERY, players.time
+    p, mp = make(stall=0.1, seed=22)
+    late = 0.045
+    clock = {k: getattr(time, k) for k in dir(time) if not k.startswith("_")}
+    try:
+        c = time.perf_counter()
+        p.sync_seek(100.0, c, 0.0)
+        wait_done(p)
+        players.HOLD_EVERY = 0.4
+        players.time = types.SimpleNamespace(
+            **{**clock, "sleep": lambda s: time.sleep(s + 0.045)})
+        observe = p._clk.observe
+        p._clk.observe = lambda pos, at: observe(pos, at + late)
+        asked = len(mp.asked)
+        time.sleep(4.0)
+        assert len(mp.asked) == asked and not p.settling(), "moved, for late events"
+        late = 0.1
+        end = time.perf_counter() + 6
+        while not p.settling():
+            assert time.perf_counter() < end, "100 ms behind, and left there"
+            time.sleep(0.02)
+        print("events 45 ms late: left alone while this program's own threads run as late")
+    finally:
+        players.HOLD_EVERY, players.time = saved
+        p._cancel()
+        mp.stop()
+
+
+class SteppedVLC:
+    """The VLC app behind its HTTP interface: its position moves every
+    0.25 s, a request takes 20 ms, and it seeks to whole seconds only."""
+
+    def __init__(self, player, length=600.0):
+        self.length, self.lock = length, threading.Lock()
+        self.at, self.pos, self.rate = time.perf_counter(), 60.0, 1.0
+        self.state, self.sent = "playing", []
+        self.step = None                      # (0.25 s tick, position reported)
+        player.duration, player.has_media = length, True
+        player._request = self.request
+
+    def truth(self, now=None):
+        now = time.perf_counter() if now is None else now
+        return self.pos + (self.rate * max(0.0, now - self.at) if self.state == "playing" else 0.0)
+
+    def set(self, pos=None, rate=None, state=None, stall=0.0):
+        now = time.perf_counter()
+        self.pos = self.truth(now) if pos is None else pos
+        self.at, self.rate = now + stall, self.rate if rate is None else rate
+        self.state = state or self.state
+        self.step = None
+
+    def request(self, params=None, timeout=2.0):
+        time.sleep(0.02)
+        with self.lock:
+            now = time.perf_counter()
+            if params:
+                self.sent.append((params["command"], params.get("val")))
+                if params["command"] == "seek":
+                    self.set(pos=float(params["val"]), stall=0.15)
+                elif params["command"] == "rate":
+                    self.set(rate=1000.0 / int(1000.0 / float(params["val"])))
+                elif params["command"] in ("pl_forcepause", "pl_forceresume"):
+                    self.set(state="paused" if "pause" in params["command"] else "playing")
+            tick = int(now / 0.25)
+            if self.step is None or self.step[0] != tick:
+                self.step = tick, self.truth(now)
+            return {"state": self.state, "position": self.step[1] / self.length,
+                    "length": int(self.length), "rate": round(self.rate, 4)}
+
+
+def external_loop():
+    """External VLC's readings scatter by 50 ms and more, and four passes
+    chased that. Judged by eight of them and to 25 ms, one or two do. And
+    what the user does in VLC's own window is not undone."""
+    saved = players.HOLD_EVERY
+    players.HOLD_EVERY = 0.3
+    p, vlc = external()
+    try:
+        for T in (200.0, 300.0):
+            c, vlc.sent[:] = time.perf_counter(), []
+            p.sync_seek(T, c, 0.0)
+            wait_done(p, timeout=40)
+            took = time.perf_counter() - c
+            err = off_line(vlc, (T, c))
+            trims = sum(1 for cmd, v in vlc.sent if cmd == "rate" and float(v) == 1.0)
+            print(f"external VLC synced: off by {err:+.0f} ms after {took:.1f} s, {trims} trims")
+            assert abs(err) < 60 and trims <= 2, (err, vlc.sent)
+        p.nudge(0.1)
+        wait_done(p, timeout=30)
+        err = off_line(vlc, (T + 0.1, c))
+        assert abs(err) < 60, err
+        n = len(vlc.sent)
+        time.sleep(3.0)
+        assert len(vlc.sent) == n, vlc.sent[n:]          # its own noise is left alone
+
+        # paused, then played on, in VLC's window: not brought back
+        with vlc.lock:
+            vlc.set(state="paused")
+        time.sleep(1.0)
+        with vlc.lock:
+            vlc.set(state="playing")
+        time.sleep(4.0)
+        assert len(vlc.sent) == n and p._line is None, vlc.sent[n:]
+        # ...nor a skip there
+        c = time.perf_counter()
+        p.sync_seek(200.0, c, 0.0)
+        wait_done(p, timeout=40)
+        n = len(vlc.sent)
+        with vlc.lock:
+            vlc.set(pos=vlc.truth() - 10.0)
+        time.sleep(5.0)
+        assert len(vlc.sent) == n and p._line is None, vlc.sent[n:]
+        print("external VLC: its noise, and a pause or a skip in its own window, left alone")
+    finally:
+        players.HOLD_EVERY = saved
+        p.stop()
+
+
+def external():
+    """An ExternalPlayer on a SteppedVLC, its poller running."""
+    p = players.ExternalPlayer(exe="vlc")
+    vlc = SteppedVLC(p)
+    p._poller = threading.Thread(target=p._poll, daemon=True)
+    p._poller.start()
+    return p, vlc
+
+
+def external_first_seek():
+    """A viewer's goals, one after another and a coarse clock's step apart,
+    while VLC's seek waits for its whole second: they move the line, and the
+    seek goes out in time. Each started that wait again: 7 s to the first
+    seek, and 19 s once."""
+    p, vlc = external()
+    rng = random.Random(23)
+    try:
+        time.sleep(0.6)
+        for frac in (0.3, 0.7):          # too close to the next second, and not
+            c, n = time.perf_counter(), len(vlc.sent)
+            while len(vlc.sent) == n:
+                took = time.perf_counter() - c
+                assert took < 2.0, f"no seek after {took:.1f} s"
+                p.sync_seek(200.0 + frac + rng.uniform(-0.008, 0.008), c, 0.0)
+                time.sleep(0.1)
+            print(f"external VLC, a goal every 0.1 s: first seek after "
+                  f"{time.perf_counter() - c:.1f} s")
+            time.sleep(0.2)
+            assert [cmd for cmd, _ in vlc.sent[n:]] == ["seek"], vlc.sent[n:]
+            p._cancel()
+    finally:
+        p.stop()
+
+
+def external_left_right():
+    """External VLC: a lost request is made again, a stall is made good, and
+    what the user does on VLC's own slider or speed menu is left. A place
+    measured off a film resting beside its line is gone to once."""
+    saved = players.HOLD_EVERY
+    players.HOLD_EVERY = 0.3
+    p, vlc = external()
+    real, lost = vlc.request, []
+
+    def request(params=None, timeout=2.0):
+        if params and lost and params.get("command") == "rate" and float(params["val"]) == 1.0:
+            lost.pop()
+            raise TimeoutError("timed out")
+        return real(params, timeout)
+
+    p._request = request
+
+    def synced():
+        c = time.perf_counter()
+        p.sync_seek(200.0, c, 0.0)
+        wait_done(p, timeout=40)
+        return 200.0, c
+
+    try:
+        time.sleep(0.6)
+        T, c = synced()
+        lost.append(1)
+        p.nudge(0.1)
+        wait_done(p, timeout=30)
+        time.sleep(1.0)
+        assert not lost and vlc.rate == 1.0, f"VLC left at {vlc.rate:.3f}x by a lost request"
+        err = off_line(vlc, (T + 0.1, c))
+        assert abs(err) < 60 and p._line is not None, err
+        print(f"external VLC: the request that ends a trim lost, made again; off by {err:+.0f} ms")
+
+        # 40 ms ahead, inside what the watch leaves: where the stream was
+        # heard is a place, not a distance to add to the line
+        T += 0.1
+        with vlc.lock:
+            vlc.set(pos=T + (time.perf_counter() - c) + 0.04)
+        time.sleep(3.0)
+        pos, at = p.clock()
+        assert abs(off_line(vlc, (T, c)) - 40) < 2 and pos - (T + at - c) > 0.01
+        assert p.ease(T + at - c, at, p.epoch())
+        wait_done(p, timeout=30)
+        err = off_line(vlc, (T, c))
+        assert abs(err) < 30, err
+
+        with vlc.lock:
+            vlc.set(stall=1.2)
+        time.sleep(1.5)
+        behind, end = off_line(vlc, (T, c)), time.perf_counter() + 25
+        while abs(off_line(vlc, (T, c))) > 60 or p.settling():
+            assert time.perf_counter() < end, off_line(vlc, (T, c))
+            time.sleep(0.05)
+        assert behind < -1100, behind
+        print(f"external VLC: a place measured from beside the line gone to once, {err:+.0f} ms; "
+              f"a stall of {-behind:.0f} ms made good")
+
+        time.sleep(1.0)
+        n = len(vlc.sent)
+        with vlc.lock:
+            vlc.set(pos=vlc.truth() - 2.0)
+        time.sleep(4.0)
+        assert len(vlc.sent) == n and p._line is None, vlc.sent[n:]
+        synced()
+        n = len(vlc.sent)
+        with vlc.lock:
+            vlc.set(rate=1.1)
+        time.sleep(2.0)
+        assert len(vlc.sent) == n and vlc.rate == 1.1 and p._line is None, vlc.sent[n:]
+        print("external VLC: 2 s back on its slider, or 1.1x, is the user's")
+    finally:
+        players.HOLD_EVERY = saved
+        p.stop()
+
+
 def main():
+    logged.clear()
+    diagnostics.log = lambda message, echo=True: logged.append(message)   # not the user's log
     # 1. the clock: dated position vs truth, despite stale, late events
     p, mp = make()
     errs = []
@@ -1420,16 +2303,10 @@ def main():
         first_set_time(ms)
         mp.stall = 0.1                     # warm now: later seeks are quick
     mp.set_time = set_time
-    import diagnostics
-    logged, real_log = [], diagnostics.log
-    diagnostics.log = lambda message, echo=True: logged.append(message)   # not the user's log
-    try:
-        c = time.perf_counter()
-        p.sync_seek(500.0, c, 0.0)
-        wait_done(p, timeout=40)
-        time.sleep(0.3)
-    finally:
-        diagnostics.log = real_log
+    c = time.perf_counter()
+    p.sync_seek(500.0, c, 0.0)
+    wait_done(p, timeout=40)
+    time.sleep(0.3)
     now = time.perf_counter()
     err = mp.truth(now) - (500.0 + now - c)
     print(f"sync through a slow first seek (3-5 s to play on): error {1000 * err:+.0f} ms; "
@@ -1506,8 +2383,28 @@ def main():
     paused_start()
     real_paused_start()
 
-    # 11. regression tests (A1, A2, S6, edge cases)
+    # 11. the loop: what a trim shows and where it ends, moved lines, a drive
+    # that stalls, what is left alone, commands in order, odd time events
+    rate_steps()
+    trim_steps()
+    rates_taken_late()
+    line_moved()
+    held_on_its_line()
+    not_held()
+    commands_in_order()
+    odd_events()
+    external_loop()
+    waking_drive()
+    moved_as_a_trim_ends()
+    pause_and_sync()
+    nudges_at_once()
+    busy_program()
+    external_first_seek()
+    external_left_right()
+
+    # 12. regression tests (A1, A2, S6, edge cases)
     rapid_small_nudges()
+    moved_only_as_it_was()
     cancel_and_rate_cleanup()
     external_security_and_keepalive()
     external_handle_kept()

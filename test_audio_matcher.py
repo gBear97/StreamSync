@@ -26,8 +26,10 @@ bench_audio.py measures real-world accuracy; this only guards regressions.
 """
 
 import os
+import queue
 import subprocess
 import tempfile
+import types
 import wave
 
 import numpy as np
@@ -129,6 +131,8 @@ def _run_all(tmp):
         # AAC priming puts the container start ~64 ms before the audio
         assert err < 0.12, f"{name}: start time mishandled, err {err:.3f}s"
 
+    other_soundtracks(tmp, clip, feats)
+
     # refine_match: the matcher's answer made exact, from the recording
     # itself - a 48 kHz loopback with a louder voice over it
     rec = audio_matcher.decode_audio(clip, start + TRUTH, CAPTURE_S)
@@ -149,12 +153,18 @@ def _run_all(tmp):
     print("refine: within half a millisecond; nothing from noise or too little")
 
     presence(tmp, clip)
+    waveform(tmp)
+    by_ear(tmp)
     centre(tmp)
     survey(tmp)
     quiet_scene(tmp)
     dts_core(tmp, clip, feats)
     chunk_boundary(clip)
     long_film_retries()
+    offsets(tmp, clip)
+    traps(tmp)
+    film_kept(clip)
+    other_speeds(clip)
     regressions(tmp, clip)
     print("AUDIO MATCHER TEST PASSED")
 
@@ -195,8 +205,257 @@ def presence(tmp, clip):
         f.writeframes((x * 32767).astype(np.int16).tobytes())
     p = audio_matcher.film_presence(wav, noise, 48000, 19.0)
     assert p.state == "quiet", f"the film's silent stretch was judged: {p}"
+    # ...and a stream silent there has not stopped; one silent elsewhere has
+    silent = audio_matcher.film_silent
+    assert silent(wav, 17.0, 18.0) and silent(wav, 15.0, 15.3) and silent(wav, 24.0, 25.0)
+    assert not silent(wav, 12.0, 12.3) and not silent(wav, 14.5, 16.0) and not silent(wav, 24.0, 25.5)
     print("presence: heard and placed within 30 ms, standing clear; noise not heard "
           "nor clear; silence missing; a silent stretch of film quiet")
+
+
+def waveform(tmp):
+    """The waveform's side of a look (Presence.wave): it hears the film through
+    a voice its features lose it under, to a few microseconds, in mono and
+    stereo alike; it hears no film in a voice alone, playing or paused, nor
+    where the stream's copy has another waveform."""
+    sr = 48000
+    rng = np.random.default_rng(31)
+    n = int(60 * sr)
+    left = 0.35 * _music(rng, n, sr) + 0.45 * _speech(rng, n, sr) + 0.03 * rng.standard_normal(n)
+    right = left + 0.1 * _music(rng, n, sr)
+    film = os.path.join(tmp, "wave.m4a")
+    _write_film(film, [left, right], sr)
+    voice = _speech(np.random.default_rng(32), n, sr) + 0.06 * np.random.default_rng(33).standard_normal(n)
+    own = np.stack([left, right], axis=1)
+
+    def db(x):
+        return 20 * np.log10(np.sqrt((x * x).mean()))
+    voice *= 10 ** ((db(own.mean(1)) + 12 - db(voice)) / 20)     # 12 dB over the film
+    both = (own + voice[:, None]).astype(np.float32)
+    alone = np.repeat(voice[:, None], 2, 1).astype(np.float32)
+
+    def looks(stream, ats=np.arange(3.0, 48.0, 0.37), off=0.0, **kw):
+        out = []
+        for at in ats:
+            i = int(round(at * sr))
+            out.append(audio_matcher.film_presence(film, stream[i:i + int(0.6 * sr)], sr, i / sr - off, **kw))
+        return [p for p in out if p.state != "quiet"]
+
+    def heard(ps, off, clear=1.0, least=controller.WATCH_WAVE_Z):
+        """Share of looks that hear the film at `off`: every other place
+        stands `clear` times as high at most."""
+        return sum(p.wave.z >= least and abs(p.wave.shift - off) < 1e-4
+                   and p.wave.next <= clear * p.wave.z for p in ps) / len(ps)
+
+    # the look's own arithmetic is the plain matched filter's
+    block = audio_matcher.film_block(film, 0.0)
+    c = audio_matcher.prep_capture(both[int(20.3 * sr):int(20.9 * sr)], sr).wave()
+    for a, count in ((-128, 51 * 256), (300 * 256 - 128, 51 * 256), (100 * 256 - 128, 288 * 256)):
+        end = a + count + c.size - 1
+        ref = np.pad(block.wave[max(a, 0):end].astype(np.float32), (max(-a, 0), 0))
+        got, want = block.matched(c, a, count), audio_matcher._matched(c, ref)
+        assert got.shape == want.shape and np.abs(got - want).max() < 0.02 * max(want.max(), 10.0), \
+            (a, count, np.abs(got - want).max(), want.max())
+
+    # under a voice 12 dB louder than the film: mono, equal channels, stereo,
+    # and a microphone in one channel only
+    forms = {"mono": both.mean(1), "equal channels": np.repeat(both.mean(1)[:, None], 2, 1), "stereo": both,
+             "voice in one channel": (own + np.stack([2 * voice, 0 * voice], 1)).astype(np.float32)}
+    for name, stream in forms.items():
+        ps = looks(stream, off=0.0123)
+        plain = sum(p.state == "heard" for p in ps) / len(ps)
+        # (at the place it is known to be, any height will do: WATCH_WAVE_SAME)
+        there, sure = heard(ps, 0.0123, least=0.0), heard(ps, 0.0123)
+        print(f"waveform, {name}, voice 12 dB over the film: best at its place, to 0.1 ms, on "
+              f"{there:.0%} of looks, for certain on {sure:.0%} (its features heard it on {plain:.0%})")
+        assert there >= 0.97 and sure >= 0.88 and plain < 0.93, (name, there, sure, plain)
+        if name == "mono":
+            mono = ps
+        elif name != "voice in one channel":
+            assert all(abs(p.wave.z - q.wave.z) < 1e-3 * q.wave.z and abs(p.ncc - q.ncc) < 1e-4
+                       for p, q in zip(ps, mono)), name
+    # ...and paused, reaching for a stream that is back 1.4 s from where it stopped
+    wide = dict(ats=np.arange(3.0, 48.0, 1.9), lo=-2.6, hi=2.0, centre=False)
+    back = heard(looks(both, off=1.4, **wide), 1.4, controller.WATCH_WAVE_CLEAR)
+    assert back >= 0.8, back
+    # a voice alone, playing or paused, up to the reach a skip is looked for in
+    ps = looks(alone)
+    late = looks(alone, **wide) + looks(alone, ats=np.arange(28.0, 32.0, 0.9), lo=-0.5, hi=27.5, centre=False)
+    top, far = max(p.wave.z for p in ps), max(p.wave.z for p in late)
+    assert top < controller.WATCH_WAVE_Z and far < controller.WATCH_SKIP_Z, (top, far)
+
+    # the film's spectra with another waveform: every 64 ms tile of the stream
+    # at a phase of its own. The features hear it as well as before
+    m = 3072
+    win = np.sqrt(np.hanning(m + 1)[:-1])
+    pad = np.pad(both.mean(1), (m, m))
+    X = np.fft.rfft(np.lib.stride_tricks.sliding_window_view(pad, m)[::m // 2] * win, axis=1)
+    y = np.fft.irfft(X * np.exp(2j * np.pi * rng.random(X.shape)), m, axis=1) * win
+    other = np.zeros(pad.size + m)
+    for k, piece in enumerate(y):
+        other[k * m // 2:k * m // 2 + m] += piece
+    qs = looks(other[m:m + n].astype(np.float32))
+    share = sum(p.state == "heard" for p in qs) / len(qs)
+    assert heard(qs, 0.0) == 0.0 and share > 0.5, (heard(qs, 0.0), share)
+    print(f"waveform: a return 1.4 s off found by {back:.0%} of looks; a voice alone stands at {top:.1f} at most, "
+          f"{far:.1f} over 28 s; another waveform with the film's spectra is left to the features ({share:.0%} heard)")
+
+
+class _Ear:
+    """A stream's sound as the loopback gives it, and a film that plays: what
+    the controller's own steps need to run on real sound, on a clock of their
+    own. The stream carries the film's time `at(t)` at t."""
+
+    def __init__(self, film, sound, sr, start):
+        self.sound, self.sr, self.now = sound, sr, start
+        self.line, self.playing, self.gen, self.moved = 0.0, True, 0, []   # film time = line + clock
+        ctl = self.ctl = controller.SyncController(queue.Queue(), self, monitor_factory=lambda name: self)
+        ctl._now, ctl._spawn, ctl.video_path = lambda: self.now, lambda fn, *a: None, film
+        ctl._lined_up, ctl._stream_heard = (film, self), (film, start, start)
+        self.watch, self.track = ctl.watch_state(), ctl.track_state()
+
+    # the monitor
+    def capture_span(self, seconds, start=None, timeout=None, allow_silence=False, stereo=False):
+        i, n = int(round((self.now - seconds) * self.sr)), int(round(seconds * self.sr))
+        return self.sound[i:i + n], self.sr, i / self.sr, i
+
+    # the player
+    def epoch(self):
+        return self.gen
+
+    def is_playing(self):
+        return self.playing
+
+    def clock(self):
+        return (self.line + self.now, self.now) if self.playing else None
+
+    def time(self):
+        return self.line + self.now
+
+    def pause(self):
+        self.playing, self.gen = False, self.gen + 1
+
+    def sync_seek(self, where, t0, offset, waiting=None, epoch=None):
+        self.line, self.playing, self.gen = where - t0 + offset, True, self.gen + 1
+        self.moved.append((round(self.now, 1), round(self.line, 4)))
+        return True
+
+    def ease(self, target, at, epoch):
+        return self.sync_seek(target, at, 0.0)
+
+    def run(self, until):
+        """The watcher's looks and the tracker's, each in its turn."""
+        track_at = self.now
+        while self.now < until:
+            wait = self.ctl.watch_step(self.watch)
+            if self.now >= track_at:
+                track_at = self.now + self.ctl.track_step(self.track)
+            self.now += wait
+
+
+def by_ear(tmp):
+    """The controller's own steps on real looks at a film whose music is made
+    of samples: a drum loop that repeats to the sample every 0.31 s, under
+    chords that change. The stream falls 0.55 s behind (a browser's hiccup),
+    or the film does (its player froze): one beat away the film's sound stands
+    as high as a voice leaves it at its own place, and the film played on
+    there for as long as the music did."""
+    sr = 16000
+    rng = np.random.default_rng(41)
+    n, beat = int(70 * sr), int(0.31 * sr)
+    t = np.arange(beat) / sr
+    hit = np.sin(2 * np.pi * 60 * t) * np.exp(-t / 0.05)
+    hit[:800] += 0.6 * rng.standard_normal(800) * np.exp(-np.arange(800) / 160)
+    hit[beat // 2:beat // 2 + 400] += 0.5 * rng.standard_normal(400) * np.exp(-np.arange(400) / 80)
+    chords = 0.25 * _music(rng, n, sr) + 0.004 * rng.standard_normal(n)
+    bare = np.zeros(n)                          # from 50 s on, the loop by itself
+    bare[int(50 * sr):] = 1.0
+    ring = sum(np.sin(2 * np.pi * round(f * 0.31) / 0.31 * t) for f in (220, 277, 330, 440))
+    x = 0.5 * np.tile(hit, n // beat + 1)[:n] + (1 - bare) * chords + 0.05 * bare * np.tile(ring, n // beat + 1)[:n]
+    film = os.path.join(tmp, "beat.wav")
+    _write_wav(film, [x], sr)
+    late = int(0.55 * sr)
+
+    def stream(gap_at):
+        i = int(gap_at * sr)
+        return np.concatenate([x[:i], np.zeros(late), x[i:]])[:n].astype(np.float32)
+    # the trap is there: a look 0.55 s off its place finds the beat, high and alone
+    p = [audio_matcher.film_presence(film, stream(10.0)[int(a * sr):int((a + 0.6) * sr)], sr, a)
+         for a in np.arange(11.0, 20.0, 0.31)]
+    fooled = sum(q.wave.z >= controller.WATCH_WAVE_Z for q in p)
+    assert fooled > len(p) / 2, "this film's beat fools nothing"
+    # the stream 0.55 s later from 22 s on
+    ear = _Ear(film, stream(22.0), sr, 10.0)
+    ear.run(26.0)
+    assert ear.playing and abs(ear.line + 0.55) < 0.02, \
+        f"3.5 s after its stream fell 0.55 s behind, the film is {ear.line + 0.55:+.3f} s off ({ear.moved})"
+    ear.run(45.0)
+    assert ear.playing and abs(ear.line + 0.55) < 0.02 and len(ear.moved) <= 2, ear.moved
+    # the film 0.55 s behind from 22 s on
+    ear = _Ear(film, x.astype(np.float32), sr, 10.0)
+    ear.run(22.0)
+    assert ear.playing and not ear.moved, ear.moved
+    ear.line -= 0.55
+    ear.run(26.0)
+    assert ear.playing and abs(ear.line) < 0.02, f"4 s after it froze the film is {ear.line:+.3f} s off ({ear.moved})"
+    # in step all along, the bare loop included: nothing there to miss
+    ear = _Ear(film, x.astype(np.float32), sr, 10.0)
+    ear.run(66.0)
+    assert ear.playing and not ear.moved and ear.gen == 0, "a film in step was paused in a bare drum loop"
+    print(f"by ear: {fooled} of {len(p)} looks one beat off find the film's drums; a stream or a film that falls "
+          f"0.55 s behind is put right within 4 s all the same")
+
+
+def other_soundtracks(tmp, clip, feats):
+    """A copy with a dub first: left to itself ffmpeg gives the dub, and the
+    stream's recording is not in it. Told which soundtrack to listen to, the
+    search, the looks and the refinement all hear that one."""
+    ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-y"]
+    dub, dubbed = os.path.join(tmp, "dub.m4a"), os.path.join(tmp, "dubbed.mkv")
+    subprocess.run([*ff, "-i", clip, "-af", "areverse", dub], check=True, capture_output=True)
+    subprocess.run([*ff, "-i", dub, "-i", clip, "-map", "0:a", "-map", "1:a", "-c", "copy",
+                    "-disposition:a:0", "default", "-disposition:a:1", "0", dubbed],
+                   check=True, capture_output=True)
+    am = audio_matcher
+    assert am.soundtracks(dubbed) == 2 and am.soundtracks(clip) == 1
+    assert am.soundtrack(dubbed) is None
+
+    def look():
+        t, score, z = am.find_match_audio(dubbed, feats)
+        return abs(t - TRUTH) < 0.12 and score >= am.SCORE_OK and z >= am.Z_OK
+    assert not look(), "the dub passed for the stream's soundtrack"
+    dub = am.film_block(dubbed, 0.0).level_db
+    try:
+        am.listen_to(dubbed, 1)
+        assert look(), "the right soundtrack was not found in"
+        assert not np.array_equal(am.film_block(dubbed, 0.0).level_db, dub), "the dub's block"
+        am.listen_to(dubbed, 0)
+        assert not look()
+    finally:
+        am.listen_to(dubbed, None)
+    assert np.array_equal(am.film_block(dubbed, 0.0).level_db, dub)
+    # ffmpeg's own pick is known by its sound, so it is not searched twice; and a
+    # watch party's comparison goes by that pick, whatever is listened to
+    assert am.is_heard(dubbed, 0) and not am.is_heard(dubbed, 1)
+    first = am.decode_audio(dubbed, 30.0, 5.0)
+    am.listen_to(dubbed, 1)
+    try:
+        assert am.is_heard(dubbed, 1) and not am.is_heard(dubbed, 0)
+        assert np.array_equal(am.decode_audio(dubbed, 30.0, 5.0), first)
+        assert not np.array_equal(am.decode_audio(dubbed, 30.0, 5.0,
+                                                  track=am.soundtrack(dubbed)), first)
+    finally:
+        am.listen_to(dubbed, None)
+    print("soundtracks: a dub first in the file, the stream's found in the second")
+
+
+def _write_film(path, chans, sr):
+    """The channels as an AAC file, by way of a wav."""
+    wav = path + ".wav"
+    _write_wav(wav, chans, sr)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-y", "-i", wav,
+                    "-c:a", "aac", "-b:a", "160k", path], check=True, capture_output=True)
+    os.remove(wav)
 
 
 def _speech(rng, n, sr):
@@ -331,10 +590,23 @@ def centre(tmp):
           f"its stereo copy {heard_two} (median ncc {m2:.2f})")
     assert heard_51 >= len(looks) - 1 and got["centre"] >= len(looks) - 2, (heard_51, got)
     assert heard_two < heard_51 and m51 - m2 > 0.15, (heard_two, m51, m2)
-    # a search for that stream (find_match_audio, as a wide search asks): in
-    # the mix its 4 s are found where the file has the music they carry, 7 s
-    # from where the stream is, and trusted there; in the centre, where the
-    # stream is. A stereo copy has no centre to look in: the mix, as ever
+    # ...and the watcher, shown such looks, listens to the centre from then on
+    # - though the waveform hears the dialogue they share in the mix as well,
+    # and puts both files where the film is
+    ctl = controller.SyncController(queue.Queue(), types.SimpleNamespace())
+    ctl.video_path = film
+    caps = [(at, stream_full[int(at * sr):int((at + 0.6) * sr)].astype(np.float32)) for at in looks]
+    shown = [audio_matcher.film_presence(film, cap, sr, at) for at, cap in caps]
+    assert all(p.wave.z >= controller.WATCH_WAVE_Z and abs(p.wave.shift) < 0.0002 for p in shown), shown
+    for i in range(controller.WATCH_CENTRE_LOOKS):
+        ctl._centre_look(shown[i % len(shown)], controller.WATCH_RULES["balanced"])
+    assert ctl._centre_on(), "a copy with its music elsewhere was never noticed"
+    # a search for that stream (find_match_audio, as a wide search asks): by
+    # the mix's features alone its 4 s are found where the file has the music
+    # they carry, 7 s from where the stream is, and trusted there; in the
+    # centre, where the stream is. By the waveform the mix finds the stream
+    # as well: its dialogue lines up to the sample there. A stereo copy has no
+    # centre to look in: the mix, as ever
     spots = (30.0, 37.5, 45.0, 52.5)
 
     def ok(score, z):
@@ -343,18 +615,26 @@ def centre(tmp):
         feats = audio_matcher.prep_capture(
             stream_full[int(at * sr):int((at + 4.0) * sr)].astype(np.float32), sr)
         lo, hi = at - 25.0, at + 33.0
-        t, score, z = audio_matcher.find_match_audio(film, feats, lo, hi)
+        alone = audio_matcher.CaptureFeatures(feats._bands, feats.weights)
+        t, score, z = audio_matcher.find_match_audio(film, alone, lo, hi)
         assert abs(t - (at - 7.0)) < 0.05 and ok(score, z), \
             f"at {at}: the mix was to find the moved music, trusted: {t - at:+.2f} s, {score:.1f}, {z:.1f}"
+        t, score, z = audio_matcher.find_match_audio(film, alone, lo, hi, centre=True)
+        assert abs(t - at) < 0.02 and ok(score, z), \
+            f"at {at}: the centre's features did not find the stream: {t - at:+.2f} s, {score:.1f}, {z:.1f}"
+        t, score, z = audio_matcher.find_match_audio(film, feats, lo, hi)
+        assert abs(t - at) < 0.001 and ok(score, z), \
+            f"at {at}: the mix's waveform did not find the stream: {t - at:+.2f} s, {score:.1f}, {z:.1f}"
         t, score, z = audio_matcher.find_match_audio(film, feats, lo, hi, centre=True)
         assert abs(t - at) < 0.02 and ok(score, z), \
             f"at {at}: the centre did not find the stream: {t - at:+.2f} s, {score:.1f}, {z:.1f}"
         t2, score2, z2 = audio_matcher.find_match_audio(stereo, feats, lo, hi, centre=True)
         assert (t2, score2, z2) == audio_matcher.find_match_audio(stereo, feats, lo, hi), \
             "a stereo film searched by its centre was not searched by its mix"
-        assert abs(t2 - (at - 7.0)) < 0.05, t2 - at
+        assert abs(t2 - at) < 0.001 and ok(score2, z2), (t2 - at, score2, z2)
     print(f"centre: a search finds the stream by the film's centre at all {len(spots)} places, "
-          f"where its mix finds the music 7 s away; a stereo copy is searched by its mix")
+          f"and by its mix's waveform, where the mix's features find the music 7 s away; "
+          f"a stereo copy is searched by its mix")
     # where the stream's copy is the file's own, the mix answers as well as ever
     p = audio_matcher.film_presence(film, same_full[int(looks[0] * sr):int((looks[0] + 0.6) * sr)]
                                     .astype(np.float32), sr, looks[0])
@@ -405,6 +685,251 @@ def centre(tmp):
         assert got_state == want, (mix_ncc, cen_ncc, got_state, want)
     print("centre: heard by its centre through a different mix; the file's own mix still "
           "heard; noise not; stereo and mono files have no centre; missing is the mix's call")
+
+
+def _stream(film, t, seconds, rng, voice=1.0):
+    """`seconds` of the film from t as a stream carries it: under a louder
+    voice (`voice` times the film's level, in bursts), at 16 kHz."""
+    x = film[int(round(t * SR)):int(round((t + seconds) * SR))].astype(np.float64)
+    v = np.convolve(rng.standard_normal(x.size), np.hamming(65), "same")
+    on = np.repeat(rng.random(x.size // 4000 + 1) < 0.7, 4000)[:x.size]
+    v *= on * voice * np.sqrt((x * x).mean()) / (np.sqrt((v * v).mean()) + 1e-12)
+    return (x + v).astype(np.float32)
+
+
+def offsets(tmp, clip):
+    """measure_offset, and the search and refine_match on top of it: where
+    the stream is at the END of a recording, to a few microseconds, or
+    nothing."""
+    am = audio_matcher
+    rng = np.random.default_rng(11)
+    film = am.decode_audio(clip, 0.0, DUR)
+    at = 60.0
+
+    # _matched_rows is _matched, row by row
+    a, b = am._whiten(film[SR:2 * SR]), am._whiten(film[SR // 2:4 * SR])
+    one, many = am._matched(a, b), am._matched_rows(a[None], b[None])[0]
+    assert np.abs(one - many).max() < 0.02 * one.max(), np.abs(one - many).max()
+
+    # mono, stereo, equal channels; 48 kHz; how far off, and which way
+    for seconds in (2.0, 4.0, 8.0):
+        x = _stream(film, at, seconds, rng, 2.0)
+        x48 = am.resample(x, SR, 48000)
+        same = np.stack([x48, x48], axis=1)
+        wide = same + 0.2 * np.outer(am.resample(_stream(film, 20.0, seconds, rng), SR, 48000),
+                                     [1.0, -1.0]).astype(np.float32)
+        for off in (0.0, 0.0831, -0.2):
+            got = [am.measure_offset(clip, y, 48000, at + off) for y in (x48, same, wide)]
+            for o in got:
+                assert o is not None and abs(o.shift + off) < 5e-5, (seconds, off, o)
+                assert o.steps == 0 and o.since == 0.0 and abs(o.until - seconds) < 0.3, o
+            assert got[0] == got[1], "equal channels are not heard as mono is"
+    # the tracker's look: 1 s, near the film's place or looking further
+    for reach in (0.4, 3.0):
+        for k in range(12):
+            x = _stream(film, at + k, 1.0, rng, 2.0)
+            o = am.measure_offset(clip, x, SR, at + k + 0.0314, reach=reach)
+            assert o is not None and abs(o.shift + 0.0314) < 5e-5, (reach, k, o)
+        noise = rng.standard_normal(SR).astype(np.float32)
+        assert am.measure_offset(clip, noise, SR, at, reach=reach) is None
+    assert am.measure_offset(clip, x48[:19200], 48000, at) is None, "0.4 s is too little"
+    f1, f2 = am.prep_capture(x48, 48000), am.prep_capture(same, 48000)
+    assert np.array_equal(f1.feats, f2.feats), "equal channels do not give mono's features"
+    for p, q in zip(am.film_presence(clip, x48[:28800], 48000, at),
+                    am.film_presence(clip, same[:28800], 48000, at)):
+        assert p == q, "film_presence hears equal channels otherwise than mono"
+    print("offset: 2, 4 and 8 s under a voice placed within 0.05 ms, mono, stereo or 48 kHz")
+
+    # steps inside the recording: the answer is the later side, never a mean
+    def spliced(pieces, voice=1.0):
+        return np.concatenate([np.zeros(int(s * SR), np.float32) if t is None
+                               else _stream(film, t, s, rng, voice) for t, s in pieces])
+    for name, pieces, now in (
+            ("a 40 ms slip", [(at, 3.0), (at + 2.96, 3.0)], -0.04),
+            ("a 25 ms slip ahead", [(at, 4.0), (at + 4.025, 2.0)], 0.025),
+            ("a 0.7 s stall", [(at, 3.0), (None, 0.7), (at + 3.0, 2.3)], -0.7),
+            ("a 1.5 s skip", [(at, 3.5), (at + 5.0, 2.5)], 1.5)):
+        x = spliced(pieces)
+        o = am.measure_offset(clip, x, SR, at)
+        assert o is not None and abs(o.shift - now) < 1e-4 and o.steps >= 1, (name, o)
+        assert abs(o.since - pieces[0][1]) < 1.0, (name, o)
+        t = am.refine_match(x, SR, clip, at + 0.01)
+        assert t is not None and abs(t - (at + now)) < 1e-4, (name, t)
+        t, score, z = am.find_match_audio(clip, am.prep_capture(x, SR), at - 40, at + 40)
+        assert abs(t - (at + now)) < 1e-3 and score >= am.SCORE_OK and z >= am.Z_OK, \
+            (name, t - at, score, z)
+    # gone too far to be found near: nothing, rather than where it was
+    x = spliced([(at, 3.0), (at + 50.0, 3.0)])
+    assert am.measure_offset(clip, x, SR, at) is None, "a stream long gone was placed"
+    assert am.refine_match(x, SR, clip, at) is None
+    print("offset: slips, a stall and a skip answered for the recording's end; "
+          "nothing once the stream is out of reach")
+
+    # another clock, and a copy at 24 for 23.976 fps: the offset at the end
+    for ppm in (50.0, -200.0, 1001.0):
+        k = 1.0 + ppm * 1e-6
+        x = am.resample(film[int(at * SR):int((at + 6.1) * SR)], SR, SR / k)[:6 * SR]
+        o = am.measure_offset(clip, x, SR, at)
+        assert o is not None and abs(o.shift - 6.0 * (k - 1.0)) < 5e-4, (ppm, o)
+        assert o.steps or abs(o.skew - ppm * 1e-6) < 6e-5, (ppm, o)
+        t, score, z = am.find_match_audio(clip, am.prep_capture(x, SR), at - 40, at + 40)
+        assert abs(t - at) < 0.02 and score >= am.SCORE_OK and z >= am.Z_OK, (ppm, t - at, score, z)
+
+    # the film's very first second, and past its end
+    x = _stream(film, 0.0, 4.0, rng)
+    for start in (0.0, 0.02):
+        t = am.refine_match(x, SR, clip, start)
+        assert t is not None and abs(t) < 1e-4, (start, t)
+    assert am.measure_offset(clip, x, SR, DUR + 60.0) is None
+
+    # no film in it: noise, a voice alone, silence, the film from elsewhere
+    voice = _stream(film, 30.0, 4.0, rng, 1.0) - film[30 * SR:34 * SR]
+    other = np.convolve(rng.standard_normal(4 * SR), np.hamming(9), "same").astype(np.float32)
+    n = 0
+    for x in (voice, other, np.zeros(4 * SR, np.float32), film[120 * SR:124 * SR].copy()):
+        for place in np.arange(12.0, 96.0, 4.0):
+            assert am.measure_offset(clip, x, SR, place) is None, place
+            n += 1
+    for x in (voice, other):
+        m = am.locate(clip, am.prep_capture(x, SR), 0.0, DUR)
+        assert m.score < am.SCORE_OK or m.z < am.Z_OK, m
+        assert m.wave is None or m.wave.conf < am.WAVE_OK, m
+    print(f"offset: clock skew to 0.1% followed, a film's first second placed; "
+          f"{n} looks at sounds without the film there answered none")
+
+
+def traps(tmp):
+    """What defeats a waveform match: sound that repeats, sound that is
+    mostly silence, and a film at another speed."""
+    am = audio_matcher
+    rng = np.random.default_rng(12)
+    n = 40 * SR
+    tt = np.arange(n) / SR
+    clicks = np.zeros(n)
+    clicks[::int(0.11 * SR)] = 1.0
+    traps = {"a drone": sum(np.sin(2 * np.pi * 61.0 * h * tt + h) / h for h in range(1, 12)),
+             "an alarm": np.sin(2 * np.pi * 980 * tt) * ((tt % 0.25) < 0.12),
+             "clicks": clicks}
+    for name, x in traps.items():
+        for room in (0.0, 0.03):
+            film = x / np.abs(x).max() * 0.5
+            film += room * film.std() * np.convolve(rng.standard_normal(n), np.ones(5) / 5, "same")
+            wav = os.path.join(tmp, f"trap-{name.split()[-1]}-{room}.wav")
+            _write_wav(wav, [film], SR)
+            for at in (6.0, 13.3, 21.7):
+                cut = film[int(at * SR):int((at + 6) * SR)] + 1e-4 * rng.standard_normal(6 * SR)
+                o = am.measure_offset(wav, cut.astype(np.float32), SR, at + 0.013)
+                assert o is None or abs(o.shift + 0.013) < 1e-3, (name, room, at, o)
+                assert room or o is None, f"{name} alone was placed: {o}"
+    print("offset: drone, alarm and clicks are placed by the room behind them, or not at all")
+
+    # a cue that comes back exactly as it was, with other sound around it
+    cue = _music(rng, 12 * SR, SR) * 0.3
+    amb = np.convolve(rng.standard_normal(90 * SR), np.ones(5) / 5, "same") * 0.1
+    film = amb.copy()
+    for t in (20, 60):
+        film[t * SR:(t + 12) * SR] += cue
+    wav = os.path.join(tmp, "repeats.wav")
+    _write_wav(wav, [film], SR)
+    for at in (23.0, 64.0):
+        t, score, z = am.find_match_audio(wav, am.prep_capture(
+            film[int(at * SR):int((at + 6) * SR)].astype(np.float32), SR))
+        assert abs(t - at) < 1e-3 and score >= am.SCORE_OK and z >= am.Z_OK, (at, t, score, z)
+    # ...and with nothing else to tell the two apart: not trusted
+    film[:] = 0.0
+    for t in (20, 60):
+        film[t * SR:(t + 12) * SR] += cue
+    wav = os.path.join(tmp, "twins.wav")
+    _write_wav(wav, [film], SR)
+    m = am.locate(wav, am.prep_capture(film[23 * SR:29 * SR].astype(np.float32), SR))
+    assert m.score < am.SCORE_OK, f"one of two identical places was trusted: {m}"
+
+    # a film that is mostly digital silence, against a sound it does not have
+    # with silence of its own at either end or in the middle
+    film[:] = 0.0
+    for t in range(5, 85, 10):
+        film[t * SR:(t + 2) * SR] = _music(rng, 2 * SR, SR) * 0.3
+    wav = os.path.join(tmp, "silence.wav")
+    _write_wav(wav, [film], SR)
+    other = _speech(rng, 6 * SR, SR).astype(np.float32)
+    high = 0.0
+    for lo, hi in ((0, 0), (0, 2), (4, 6), (2, 3)):
+        x = other.copy()
+        x[lo * SR:hi * SR] = 0.0
+        for at in np.arange(3.0, 78.0, 2.5):
+            assert am.measure_offset(wav, x, SR, at) is None, (lo, hi, at)
+        rec = am._Sound(am._whole(x))
+        high = max(high, am._wave_nominees([(0.0, am._FileSound(film.astype(np.float32)))], rec)[0][0])
+    assert high < am.WAVE_OK, f"chance reached {high:.1f} sigmas in a silent film"
+    # and one it does have, its first or last third or its middle silent
+    for lo, hi in ((0, 2), (4, 6), (2, 3)):
+        x = am.decode_audio(wav, 14.0, 6.0) + 0.01 * rng.standard_normal(6 * SR).astype(np.float32)
+        x[lo * SR:hi * SR] = 0.0
+        o = am.measure_offset(wav, x, SR, 14.05)
+        assert o is None or abs(o.shift + 0.05) < 1e-4, (lo, hi, o)
+    print(f"offset: a repeated cue is placed by what surrounds it, two identical places refused; "
+          f"in a mostly silent film chance reached {high:.1f} sigmas of the {am.WAVE_OK:.0f} needed")
+
+
+def film_kept(clip):
+    """What a search keeps of the film (_FileSound) gives the sound back: a
+    stretch whitened from the bytes of a longer search is the stretch
+    whitened in full, and so is one cut from a chunk whitened throughout."""
+    am = audio_matcher
+    film = am.decode_audio(clip, 0.0, 120.0)
+    full, short, long = am._whiten(film), am._FileSound(film), am._FileSound(film, many=True)
+    assert short.feats().dtype == np.float16 and np.array_equal(short.feats(), long.feats())
+    assert long._pcm is None and long._bytes[0].nbytes == film.size, "a long search keeps the samples"
+    c = am._whole(film[50 * SR:52 * SR])
+    want = am._matched(c, full[49 * SR:53 * SR])
+    for sound in (long, short, long):
+        got = am._matched(c, sound.cut(49 * SR, 4 * SR))
+        assert np.argmax(got) == np.argmax(want) and got.max() > 0.9 * want.max(), (got.max(), want.max())
+        assert np.abs(got - want).max() < 0.1 * want.max()
+        for lo in (-SR, film.size - SR):                    # past either end: silence
+            piece = sound.cut(lo, 2 * SR)
+            assert piece.size == 2 * SR and not piece[:SR // 2 if lo < 0 else 0].any()
+        long.white()                                        # (then whitened throughout)
+        assert long._bytes is None and long.white().nbytes == film.size
+    # any volume is scored alike, by the features alone too
+    x = film[70 * SR:76 * SR] + 0.05 * np.random.default_rng(1).standard_normal(6 * SR).astype(np.float32)
+    seen = []
+    for level in (1.0, 0.1, 0.003):
+        f = am.prep_capture(x * level, SR)
+        t, score, z = am.find_match_audio(clip, am.CaptureFeatures(f._bands, f.weights), 20.0, 120.0)
+        assert abs(t - 70.0) < 0.05 and score >= am.SCORE_OK and z >= am.Z_OK, (level, t, score, z)
+        seen.append(z)
+    assert max(seen) - min(seen) < 0.05 * max(seen), seen
+    print("film kept: bytes and whole chunks whiten alike; the features score any volume the same")
+
+
+def other_speeds(clip):
+    """A stream of the film at 25 frames a second for 23.976, or the other
+    way: said so, not placed somewhere near; at 0.1% off, placed."""
+    am = audio_matcher
+    film = am.decode_audio(clip, 0.0, DUR)
+    rng = np.random.default_rng(41)       # (not render_clip's 3: its noise is in the film)
+    at = 60.0
+    for speed in (25 / 23.976, 23.976 / 25):
+        n = int(6 * speed * SR) + 1
+        x = am.resample(film[int(at * SR):int(at * SR) + n], int(round(SR * speed)), SR)[:6 * SR]
+        x = x + 0.05 * rng.standard_normal(x.size).astype(np.float32)
+        try:
+            got = am.find_match_audio(clip, am.prep_capture(x, SR), 20.0, 120.0)
+        except matcher.MatchError as e:
+            assert isinstance(e, am.OtherSpeed) and abs(e.speed - speed) < 1e-9, e
+            assert ("faster" if speed > 1 else "slower") in str(e) and "4%" in str(e), e
+        else:
+            raise AssertionError(f"a stream at {speed:.3f}x was placed: {got}")
+    x = am.resample(film[int(at * SR):int(at * SR) + 6 * SR + 200], 16016, SR)[:6 * SR]
+    t, score, z = am.find_match_audio(clip, am.prep_capture(x, SR), 20.0, 120.0)
+    assert abs(t - at) < 0.02 and score >= am.SCORE_OK and z >= am.Z_OK, (t - at, score, z)
+    # no film in it: no speed is claimed
+    for k in range(3):
+        noise = np.convolve(rng.standard_normal(6 * SR), np.hamming(9), "same").astype(np.float32)
+        t, score, z = am.find_match_audio(clip, am.prep_capture(noise, SR), 20.0, 120.0)
+        assert score < am.SCORE_OK or z < am.Z_OK, (t, score, z)
+    print("other speeds: 4% faster and slower are named and refused, 0.1% is placed, noise is neither")
 
 
 def survey(tmp):
@@ -504,7 +1029,7 @@ def dts_core(tmp, clip, feats):
 
     real, tried = audio_matcher._decode, []
 
-    def decode(path, t0, dur, sr, opts):
+    def decode(path, t0, dur, sr, opts, track=None):
         tried.append(tuple(opts))
         return np.zeros(0, np.float32) if opts else real(path, t0, dur, sr, opts)
 
@@ -593,7 +1118,7 @@ def long_film_retries():
              audio_matcher.features, audio_matcher._score_curve)
     decoded = []
 
-    def decode(path, t0, dur, sr=audio_matcher.SR):
+    def decode(path, t0, dur, sr=audio_matcher.SR, track=None):
         decoded.append((path, t0, dur))
         return np.zeros(sr, np.float32)
 

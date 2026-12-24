@@ -5,7 +5,10 @@ hands out blocks late by a random scheduling delay, the way a busy
 machine does. The monitor must date a recording by that true clock -
 not by whenever its read happened to return - slice exactly the samples
 asked for, and refuse a recording that spans a delivery stall (WASAPI
-loopback sends nothing at all while nothing plays).
+loopback sends nothing at all while nothing plays). The count of samples
+keeps to the clock when a busy machine loses some or the stream stops and
+returns, a surround device is mixed down as a player would, and the monitor
+follows the default sound output to another device.
 
 No stamp can beat the promptest block delivery the machine manages, and
 that floor is the host's, not the monitor's: a few tenths of a ms on
@@ -366,11 +369,94 @@ def main():
     finally:
         mon.stop()
 
+    channel_tests()
     system_audio_tests()
     source_choice_tests()
     playout_tests()
+    held_up_tests()
+    mark_tests()
+    default_output_tests()
+    unplugged_tests()
     windows_source_tests()
+    com_test()
     print("AUDIO CAPTURE TEST PASSED")
+
+
+# --- what a device's channels come to -------------------------------------
+
+class ChannelDevice(FakeDevice):
+    """Hands out `sound`, (frames, channels), from its start."""
+
+    def __init__(self, sound, mask=None):
+        super().__init__(jitter=0.002)
+        self.sound = sound
+        if mask is not None:
+            self.channel_mask = mask
+
+    def record(self, numframes):
+        lo = self.n
+        super().record(numframes)
+        return self.sound[lo:lo + numframes]
+
+
+def channel_tests():
+    import audio_capture as ac
+
+    rng = np.random.default_rng(7)
+    n = 20 * SR
+    pair = (0.3 * rng.standard_normal((n, 2))).astype(np.float32)
+
+    def heard(sound, seconds=0.3, mask=None, kind="loopback"):
+        """(what is recorded of `sound`, that stretch of it)."""
+        mon = AudioMonitor(kind, sr=SR, keep=30,
+                           source=lambda: (ChannelDevice(sound, mask), "hint"))
+        try:
+            data, _, _, lo = mon.capture_span(seconds, start=mon.mark())
+        finally:
+            mon.stop()
+        assert data.shape == (int(seconds * SR),) and data.dtype == np.float32
+        return data, sound[lo:lo + len(data)]
+
+    # 15. two channels are their mean, to the bit, and one is itself; so are
+    # a host's microphone's, however many
+    for sound, kind in ((pair, "loopback"), (pair[:, :1], "loopback"), (pair, "mic"),
+                        (np.repeat(pair, 4, axis=1), "mic")):
+        x, true = heard(sound, kind=kind)
+        assert np.array_equal(x, true.mean(axis=1)), (sound.shape, kind)
+    x, true = heard(pair[:, 0])
+    assert np.array_equal(x, true)
+
+    # 16. a 7.1 device with a browser's stereo in the front pair: the same
+    # recording as from a stereo device, not one 12 dB down, so a quiet
+    # stream is not taken for silence
+    for mask in (0x63F, None):
+        wide = np.zeros((n, 8), np.float32)
+        wide[:, :2] = pair
+        x, true = heard(wide, mask=mask)
+        assert np.array_equal(x, true[:, :2].mean(axis=1)), mask
+        x, true = heard(wide * (3e-4 / np.abs(pair.mean(axis=1)).max()), mask=mask, seconds=0.5)
+        assert np.abs(true.mean(axis=1)).max() < ac.SILENCE < np.abs(x).max()
+    # and with the other speakers playing, the middle of a player's downmix:
+    # the centre and the surrounds 3 dB down, the bass left out, by the
+    # device's mask
+    for mask, order in {0x3F: "FL FR FC LFE BL BR", 0x60F: "FL FR FC LFE SL SR",
+                        0x63F: "FL FR FC LFE BL BR SL SR", 0x33: "FL FR BL BR",
+                        0xB: "FL FR LFE", 0x107: "FL FR FC BC"}.items():
+        weights = ac.mono_weights(len(order.split()), mask)
+        want = [{"FL": .5, "FR": .5, "FC": .7071, "LFE": 0, "BC": .5}.get(name, .3536)
+                for name in order.split()]
+        assert np.allclose(weights, want, atol=1e-4), (hex(mask), weights)
+    # ...as the monitor mixes it
+    for channel, weight in ((2, .7071), (3, 0.0), (5, .3536)):
+        one = np.zeros((n, 8), np.float32)
+        one[:, 0], one[:, channel] = 0.01, pair[:, 0]
+        x, true = heard(one, mask=0x63F)
+        assert np.allclose(x, 0.005 + weight * true[:, channel], atol=1e-4), channel
+    # channels nobody names (an audio interface): none is dropped
+    for channels in (3, 4, 6, 16):
+        weights = ac.mono_weights(channels, 0x3 if channels != 6 else None)
+        assert (weights[:2] == 0.5).all() and (weights[2:] > 0.35).all()
+    print("channels: two are their mean; 7.1 with a stereo stream is as loud as stereo")
 
 
 # --- This Mac's sound: SystemAudioRecorder over a fake sstap ---------------
@@ -421,12 +507,19 @@ while True:
         x = np.zeros(block, "<f4")
     else:
         x = (0.5 * np.sin(2 * np.pi * 440 * np.arange(n, n + block) / rate)).astype("<f4")
-    send_host, send_flags = host, 3
+    if mode == "drop" and n == 5 * block:
+        n += block
+        continue
+    send_host, send_flags, count = host, 3, n
+    if mode == "late_host" and n == 5 * block:
+        send_host += 0.02                        # one time that is off...
+    elif mode == "odd_count" and n >= 5 * block:
+        count += 960                             # ...or the count: nothing is missing
     if mode == "bad_host" and n == block:
         send_host, send_flags = 0.0, 2           # hostTimeValid cleared
     elif mode == "bogus_host" and n == block:
         send_host, send_flags = 0.0, 3           # implausible host despite valid bit
-    out.write(b"SSA1" + struct.pack("<IdddII", 0, send_host, float(n),
+    out.write(b"SSA1" + struct.pack("<IdddII", 0, send_host, float(count),
                                     time.perf_counter(), block, send_flags) + x.tobytes())
     # a --compare source's blocks are not the stream's
     out.write(b"SSA1" + struct.pack("<IdddII", 1, host, float(n),
@@ -455,10 +548,12 @@ def system_audio_tests():
         with open(fake, "w", encoding="utf-8") as f:
             f.write(FAKE_SSTAP)
 
+        said = []
+
         def monitor(sr=48000, **opt):
             cmd = [sys.executable, fake] + [f"{k}={v}" for k, v in opt.items()]
             src = ac.SystemAudioSource(cmd=cmd)
-            mon = AudioMonitor("loopback", sr=sr, keep=30,
+            mon = AudioMonitor("loopback", sr=sr, keep=30, log=said.append,
                                source=lambda: (src.recorder(sr), src.hint))
             return mon, src
 
@@ -522,9 +617,10 @@ def system_audio_tests():
         print("system audio: silence explained (refused permission / nothing playing)")
 
         # 8. sstap's own error reaches the user and cleans up the child process
+        # (the fake is a Python that loads numpy: 5 s on a PC with every core busy)
         mon, src = monitor(mode="error")
         try:
-            mon.capture(0.2, timeout=5.0)
+            mon.capture(0.2, timeout=30.0)
             raise AssertionError("an sstap error was not reported")
         except RuntimeError as e:
             assert "would not let StreamSync" in str(e), e
@@ -537,11 +633,11 @@ def system_audio_tests():
         mon, src = monitor(mode="change")
         try:
             try:                          # the fake switches outputs at 0.3 s
-                mon.capture(1.0, start=mon.mark(), timeout=5.0)
+                mon.capture(1.0, start=mon.mark(), timeout=30.0)
                 raise AssertionError("a changed output went unnoticed")
             except RuntimeError as e:
                 assert "sound output changed" in str(e), e
-            data, _, _ = mon.capture(0.1, start=mon.mark(), timeout=5.0)
+            data, _, _ = mon.capture(0.1, start=mon.mark(), timeout=30.0)
             assert data.size == 4800
         finally:
             mon.stop()
@@ -549,13 +645,50 @@ def system_audio_tests():
         # 10. a garbled stream is an error, not a hang
         mon, _ = monitor(mode="garbage")
         try:
-            mon.capture(1.0, start=mon.mark(), timeout=5.0)
+            mon.capture(1.0, start=mon.mark(), timeout=30.0)
             raise AssertionError("garbage from sstap was accepted")
         except RuntimeError as e:
             assert "unexpected" in str(e), e
         finally:
             mon.stop()
         print("system audio: errors, output change and garbage handled")
+
+        # 10b. the place of a block sstap dropped is kept: the sound after it
+        # stays where it was heard
+        def tone(t):
+            return 0.5 * np.sin(2 * np.pi * 440 * t)
+
+        for rate in (48000, 44100):
+            said.clear()
+            mon, src = monitor(rate=rate, mode="drop")
+            try:
+                data, _, t0, lo = mon.capture_span(0.4, start=mon.mark())
+                t = (lo + np.arange(data.size)) / 48000
+                # (resampled, the hole is not a whole number of samples long)
+                off = t0 - (src.rec.hello["test_t0"] + lo / 48000)
+                half = 0.0 if rate == 48000 else 0.5 / 48000
+                assert abs(off) < 2e-6 + half, (rate, off)
+                a, b = 5 * 512 / rate, 6 * 512 / rate       # the dropped block
+                hole = (t > a) & (t < b - 1 / rate)
+                sound = (t < a - 1 / rate) | (t > b)
+                assert hole.sum() > 400 and np.allclose(np.abs(data[hole]), ac.FILLER), rate
+                worst = np.abs(data[sound] - tone(t[sound])).max()
+                assert worst < 3e-3 + half * 0.5 * 2 * np.pi * 440, (rate, worst)
+                assert len(said) == 1 and "sound lost 1 time, 1" in said[0], said
+            finally:
+                mon.stop()
+        # ...and only what its count and its clock agree on is dropped
+        for mode in ("late_host", "odd_count"):
+            said.clear()
+            mon, src = monitor(mode=mode)
+            try:
+                data, _, t0, lo = mon.capture_span(0.4, start=mon.mark())
+                assert abs(t0 - (src.rec.hello["test_t0"] + lo / 48000)) < 2e-6, mode
+                assert np.allclose(data, tone((lo + np.arange(data.size)) / 48000),
+                                   atol=1e-5) and not said, (mode, said)
+            finally:
+                mon.stop()
+        print("system audio: the place of a block sstap dropped is kept")
 
 
 def source_choice_tests():
@@ -659,6 +792,10 @@ class FakeWasapi:
 
     def __exit__(self, *exc):
         return False
+
+    def _capture_available_frames(self):    # the next packet, once handed over
+        due = self.play_time(self.k * self.N) - self.LEAD
+        return self.N if time.perf_counter() >= due and not self.silent(self.k) else 0
 
     def _capture_buffer(self):      # soundcard's own: no timestamp asked for
         return None, self.N, 0
@@ -787,6 +924,490 @@ def playout_tests():
     print("playout stamps: no stamps, or no hook - dated by arrival as before")
 
 
+class HeldClock:
+    """time, for a reader the PC holds up: a sleep now and then takes
+    hold() seconds longer than it asked for."""
+
+    def __init__(self, hold):
+        self.now, self.hold = 1000.0, hold
+
+    def perf_counter(self):
+        return self.now
+
+    monotonic = perf_counter
+
+    def sleep(self, s):
+        self.now += s + self.hold()
+
+
+class RingLoopback:
+    """A Windows loopback read through soundcard 0.4.6's _record_chunk(),
+    copied here, over a ring that holds `room` frames: the packets that find
+    it full are lost, and the next one is flagged. playing(k): there is a
+    packet for period k. A sample's value says which frame it is, and none
+    is so small as to pass for silence. stamp(k, t) is what WASAPI says of a
+    packet that plays at t, (time, flags); arrive(k), how late it is handed
+    over; count(k), its position, counted at `rate` frames a second."""
+
+    SR, N, LEAD, LEAST = 48000, 480, 0.0105, 4096
+
+    def __init__(self, clock, playing, room, stamp=None, arrive=None, rate=48000, count=None):
+        self.clock, self.playing, self.room = clock, playing, room
+        self.stamp = stamp or (lambda k, t: (t, 0))
+        self.arrive = arrive or (lambda k: 0.0)
+        self.count = count or (lambda k: k * self.N * rate // self.SR)
+        self.channelmap = [0, 1]
+        self.t0, self.k, self.queue, self.flag, self.idle = clock.now, 0, [], 1, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def play_time(self, frame):
+        return self.t0 + 0.01 + self.LEAD + frame / self.SR
+
+    def _capture_available_frames(self):
+        while self.t0 + (self.k + 1) * 0.01 + self.arrive(self.k) <= self.clock.now:
+            if self.playing(self.k):
+                if (len(self.queue) + 1) * self.N > self.room:
+                    self.flag = 1
+                else:
+                    self.queue.append((self.k, self.flag))
+                    self.flag = 0
+            self.k += 1
+        return self.N if self.queue else 0
+
+    def _record_chunk(self):
+        while self._capture_available_frames() == 0:
+            if self.idle is None:
+                self.idle = self.clock.now
+            self.clock.sleep(0.003 / 4)
+            idle = self.clock.now - self.idle
+            if idle > 0.04:
+                self.idle += idle
+                return np.zeros(int(self.SR * idle) * 2, np.float32)
+        self.idle = None
+        k, flag = self.queue.pop(0)
+        t, wrong = self.stamp(k, self.play_time(k * self.N))
+        self.current = int(round(t * 1e7)), flag | wrong, self.count(k)
+        self._capture_buffer()
+        frames = np.arange(k * self.N, (k + 1) * self.N)
+        return np.repeat(((frames + self.LEAST) * 2.0 ** -24).astype(np.float32), 2)
+
+
+def held_up_tests():
+    """The count of samples keeps to the clock whatever is missing."""
+    import types
+
+    import audio_capture as ac
+
+    def run(seconds, playing, hold, room=48000, counter=48000, **how):
+        """What a monitor holds after `seconds`: which frame each sample is
+        (-1: silence, -2: filler), the most any of them is off its place, ms,
+        and the log. counter: the rate its layout says packets are counted at."""
+        clock = HeldClock(hold)
+        real, ac.time = ac.time, clock
+        logs = []
+        try:
+            dev = RingLoopback(clock, playing, room, **how)
+            rec = ac.PlayoutRecorder(dev, dev.SR, name="Speakers (fake)", hook=fake_hook,
+                                     log=logs.append, layout=lambda rec: (3, counter))
+            mon = AudioMonitor("loopback", keep=1e6, log=logs.append)
+            with rec:
+                while clock.now < 1000.0 + seconds:
+                    data, end = rec.record_stamped()
+                    if len(data):
+                        mon._take(data.mean(axis=1), end, rec.lost)
+                        mon._say_lost("Speakers (fake)")
+        finally:
+            ac.time = real
+        sound = mon._slice(0, mon._total)
+        frame = np.maximum(np.rint(sound * 2.0 ** 24).astype(np.int64) - dev.LEAST, -1)
+        frame[np.abs(sound) == np.float32(ac.FILLER)] = -2
+        on = np.nonzero(frame >= 0)[0]
+        # where the count puts each sounding sample, against when it played
+        start = min(t - end / dev.SR for end, t, _ in mon._blocks)
+        off = start + on / dev.SR - dev.play_time(frame[on])
+        return frame, 1000 * np.abs(off).max(), logs
+
+    rng = np.random.default_rng(11)
+
+    def held(p):
+        since = [0]                      # sleeps since the last one: never two in a row,
+                                         # or what the first lost would pass for quiet
+
+        def hold():
+            since[0] += 1
+            if since[0] < 50 or rng.random() >= p:
+                return 0.0
+            since[0] = 0
+            return float(rng.uniform(0.025, 0.06))
+        return hold
+
+    # 19. a reader held up 25-60 ms now and then loses nothing with a second
+    # of room, and nothing moves (soundcard makes zeros up meanwhile)
+    frame, off, logs = run(20, lambda k: True, held(0.003), int(ac.BUFFER_S * 48000))
+    assert off < 0.03, f"sound moved by {off:.2f} ms"
+    assert np.array_equal(frame, np.arange(frame.size)) and not any("lost" in m for m in logs)
+    # with soundcard's own 22 ms, sound is lost: its place is kept, and not
+    # with silence, which would pass for the stream having stopped
+    frame, off, logs = run(130, lambda k: True, held(0.003), 1056)
+    lost = (frame == -2).sum()
+    assert lost > 48000 and off < 0.03 and not (frame == -1).any(), (lost, off)
+    # a line at once, then one a minute, with what came since
+    said = [m for m in logs if "sound lost" in m]
+    assert len(said) == 3 and "sound lost 1 time, " in said[0], logs
+    assert "ms in all" in said[1] and int(said[1].split("lost ")[1].split()[0]) > 20, said
+    # ...counted by the device at its own rate, whatever that is
+    for rate in (44100, 96000):
+        frame, off, logs = run(20, lambda k: True, held(0.003), 1056, counter=rate, rate=rate)
+        assert (frame == -2).sum() > 4800 and off < 0.03, (rate, off)
+    # but nothing is taken for lost where nothing counts, or the count alone jumps
+    frame, _, logs = run(20, lambda k: True, held(0.003), 1056, counter=None)
+    assert not (frame == -2).any() and not any("lost" in m for m in logs)
+    frame, off, logs = run(5, lambda k: True, held(0), counter=48000,
+                           count=lambda k: k * 480 + 960 * (k > 200))
+    assert np.array_equal(frame, np.arange(frame.size)) and off < 0.03
+
+    # 19b. a stamp that is late is no loss, and no harm: the tightest of the
+    # rest dates the sound. One that is early is not believed
+    for name, stamp in (
+            ("one 20 ms late", lambda k, t: (t + 0.020 * (k == 300), 0)),
+            ("one 200 ms late", lambda k, t: (t + 0.200 * (k == 300), 0)),
+            ("the first three late", lambda k, t: (t + 0.030 * (k < 3), 0)),
+            ("0 to 6 ms late", lambda k, t: (t + rng.uniform(0, 0.006), 0)),
+            ("0 to 20 ms late", lambda k, t: (t + rng.uniform(0, 0.020), 0)),
+            ("one 20 ms early", lambda k, t: (t - 0.020 * (k == 300), 0)),
+            ("one 100 ms early", lambda k, t: (t - 0.100 * (k == 300), 0)),
+            ("one 900 ms early", lambda k, t: (t - 0.900 * (k == 300), 0)),
+            ("stuck for 0.2 s", lambda k, t: (t - 0.01 * (k - 300) * (300 <= k < 320), 0))):
+        frame, off, logs = run(8, lambda k: True, held(0), stamp=stamp)
+        assert np.array_equal(frame, np.arange(frame.size)), name
+        assert off < 0.2, f"{name}: {off:.2f} ms off"
+        assert not any("lost" in m for m in logs), (name, logs)
+    # ...nor while the reader is held up, when they alone say whether the
+    # device had gone quiet
+    frame, off, _ = run(60, lambda k: True, held(0.01),
+                        stamp=lambda k, t: (t + rng.uniform(0, 0.006), 0))
+    assert np.array_equal(frame, np.arange(frame.size)) and off < 0.2, off
+    # a device whose delay does change is believed from its second packet on
+    frame, off, _ = run(8, lambda k: True, held(0), stamp=lambda k, t: (t - 0.05 * (k > 1), 0))
+    assert abs(off - 50) < 0.1, off
+    print("stamps: late ones forgiven, early ones not believed, none taken for lost sound")
+
+    # 20. a stream that stops and comes back is heard back when it was, after
+    # short stops and long, and from a device quiet at first
+    for stop, back in ((150, 158), (151, 190), (153, 1500), (0, 137)):
+        for p in (0.0, 0.003):
+            frame, off, _ = run(back / 100 + 2, lambda k: not stop <= k < back,
+                                held(p), 48000)
+            assert off < 0.03 and not (frame == -2).any(), (stop, back, p, off)
+            assert (np.diff(frame[frame >= 0]) == 1).sum() >= (stop + 150) * 480 - 2
+    # ...whatever is wrong with the first packets' stamps, with packets that
+    # come in bunches, after they have played, and whether or not the device
+    # goes on counting while it is quiet
+    def quiet(k):
+        return not 150 <= k < 230
+    for name, how in (("the first three flagged",
+                       dict(stamp=lambda k, t: (t, 4 * (230 <= k < 233)))),
+                      ("the first 15 ms late",
+                       dict(stamp=lambda k, t: (t + 0.015 * (k == 230), 0))),
+                      ("the last 15 ms late",
+                       dict(stamp=lambda k, t: (t + 0.015 * (k == 149), 0))),
+                      ("three at a time", dict(arrive=lambda k: 0.01 * (2 - k % 3))),
+                      ("five at a time", dict(arrive=lambda k: 0.01 * (4 - k % 5))),
+                      ("not counted", dict(count=lambda k: 480 * (k - 80 * (k >= 230))))):
+        frame, off, logs = run(5, quiet, held(0), **how)
+        assert off < 0.03 and not (frame == -2).any(), (name, off)
+        silent = (frame[np.argmax(frame >= 0):] == -1).sum()
+        assert silent == 80 * 480, (name, silent / 480)
+    # ...and by a reader held up for 0.6 s as the sound returns
+    late = [0.6]
+    hold = lambda: late.pop() if late and ac.time.now > 1001.9 else 0.0
+    frame, off, _ = run(5, lambda k: not 100 <= k < 200, hold, 48000)
+    assert not late and off < 0.03 and not (frame == -2).any(), (late, off)
+    print("held-up reader, stops and returns: every sample counted to its place")
+
+    # 20b. the monitor keeps the place of what a source says it lost
+    def take(blocks):
+        """(sound, monitor, log) from (level, samples lost before it) blocks."""
+        logs = []
+        mon = AudioMonitor("loopback", sr=SR, keep=1e6, log=logs.append)
+        t = 50.0
+        for level, lost in blocks:
+            t += lost / SR + 0.01
+            mon._take(np.full(SR // 100, level, np.float32), t, lost)
+            mon._say_lost("x")
+        return mon._slice(0, mon._total), mon, logs
+
+    ok, lost = (0.1, 0), (0.1, 160)
+    x, mon, logs = take([ok, ok, lost, ok])
+    assert x.size == 6 * 80 and np.array_equal(np.abs(x[160:320]),
+                                               np.full(160, ac.FILLER, np.float32))
+    assert abs(x[160:320].sum()) < 1e-9 and abs(mon.stamp(0) - 50.0) < 1e-9
+    assert logs == ["listening to x: sound lost 1 time, 20 ms in all, the computer being too "
+                    "busy to fetch it - its place is kept"], logs
+    # a hole too long to bridge stays one, and a recording across it is refused
+    x, mon, logs = take([ok, (0.1, 3200), ok])
+    assert x.size == 3 * 80 and not logs and mon.stamp(80) - mon.stamp(0) > 0.4
+    # in a stream that is silent, or stops or returns there, a hole is silence
+    for blocks in ([(0.0, 0), (0.0, 160)], [ok, (0.0, 160)], [(0.0, 0), lost]):
+        x, _, _ = take(blocks)
+        assert x.size == 4 * 80 and not x[80:240].any(), blocks
+    print("lost sound: its place kept, as the source counts it; the log at once, then once "
+          "a minute")
+
+    # 21. Windows is asked for that second; elsewhere a block size would hold
+    # sound back, so none is given
+    asked = []
+    mic = types.SimpleNamespace(name="Speakers", recorder=lambda **kw: asked.append(kw))
+    saved = ac.IS_WINDOWS
+    try:
+        for ac.IS_WINDOWS in (True, False):
+            ac.LoopbackSource(mic).recorder(48000)
+    finally:
+        ac.IS_WINDOWS = saved
+    assert asked == [{"samplerate": 48000, "blocksize": 48000}, {"samplerate": 48000}], asked
+    # which speaker each channel is comes from the device, if it says
+    for layout, want in ((lambda rec: (0x63F, SR), 0x63F), (None, None)):   # the fake has none
+        with ac.PlayoutRecorder(FakeWasapi(channels=8), SR, hook=fake_hook, layout=layout) as rec:
+            assert rec.channel_mask == want, rec.channel_mask
+
+    # 21b. with no stamps to be had, that second would bring soundcard's
+    # made-up zeros and the sound they stand for: its own buffer is taken
+    opened, logs = [], []
+
+    class Plain(FakeWasapi):
+        def __init__(self, **kw):
+            super().__init__()
+            self.asked, self.open = kw, None
+
+        def __enter__(self):
+            self.open = True
+            return super().__enter__()
+
+        def __exit__(self, *exc):
+            self.open = False
+
+    def recorder(**kw):
+        opened.append(Plain(**kw))
+        return opened[-1]
+
+    def no_hook(rec, note):
+        raise AttributeError("no _ppCaptureClient")
+    mic = types.SimpleNamespace(name="Speakers", recorder=recorder)
+    saved, ac.IS_WINDOWS = ac.IS_WINDOWS, True
+    try:
+        with ac.LoopbackSource(mic, hook=no_hook, log=logs.append).recorder(SR) as rec:
+            assert [r.asked for r in opened] == [{"samplerate": SR, "blocksize": SR},
+                                                 {"samplerate": SR}], opened
+            assert [r.open for r in opened] == [False, True] and rec.rec is opened[1]
+            assert rec.record_stamped(160)[0].shape == (160, 2) and rec.lost == 0
+        assert not opened[1].open and any("no packet times" in m for m in logs), logs
+    finally:
+        ac.IS_WINDOWS = saved
+
+
+def default_output_tests():
+    """No device named: the monitor goes where the default output goes."""
+    import audio_capture as ac
+
+    class Speaker(FakeDevice):
+        def __init__(self, level, moved):
+            super().__init__(jitter=0.002)
+            self.level, self.moved, self.name = level, moved, f"speaker {level}"
+
+        def record(self, numframes):
+            self.lost = 400 if opened[1:] and self.n == 0 else 0
+            return 0 * super().record(numframes) + self.level
+
+    opened, asked, logs = [], [], []
+    default = [0.1]
+
+    def source():
+        level = default[0]
+
+        def moved():
+            asked.append(threading.current_thread())
+            if default[0] is None:
+                raise OSError("no default output just now")
+            return default[0] != level
+        opened.append(Speaker(level, moved))
+        return opened[-1], "hint"
+
+    saved, ac.FOLLOW_S = ac.FOLLOW_S, 0.05
+    mon = AudioMonitor("loopback", sr=SR, keep=30, source=source, log=logs.append)
+    try:
+        # 22. the same default, or none to be told of: the device is kept
+        mark = mon.mark()
+        first, _, _, lo = mon.capture_span(0.4, start=mark)
+        assert np.allclose(first, 0.1) and lo == mark and len(opened) == 1 and len(asked) >= 4
+        default[0] = None
+        x, _, _, _ = mon.capture_span(0.4, start=lo + first.size)
+        assert np.allclose(x, 0.1) and len(opened) == 1 and not logs, logs
+        # another one: opened within a look, nothing of the old one left, and
+        # a mark from before still good
+        default[0] = 0.2
+        time.sleep(0.3)
+        x, _, t0, at = mon.capture_span(0.2, start=lo)
+        assert len(opened) == 2 and np.allclose(x, 0.2), (len(opened), x[:3], x[-3:])
+        assert at > lo + first.size and mon.running()
+        assert abs(t0 - opened[1].true_time(at - mon._first)) < 0.05
+        assert logs == ["listening to speaker 0.1: no longer the default sound output - "
+                        "going over to the new one"], logs
+        # its first block follows nothing, whatever it says was lost before it
+        assert np.allclose(mon._blocks[0][2], 0.2) and mon._first == mon._blocks[0][0] - 160
+        assert set(asked) == {mon._thread}, "asked on another thread than the device's own"
+    finally:
+        mon.stop()
+        ac.FOLLOW_S = saved
+    print("default output: followed when it changes, kept when nothing can be told")
+
+
+class ClockedDevice(FakeDevice):
+    """Blocks of 20 ms, each dated exactly. Sample n is n + 1000 and is
+    heard at t_dev + n / SR. held: (from, until), s from its start, in which
+    it hands nothing over; what was heard meanwhile then comes at once."""
+
+    lost = 0
+    name = "clocked"
+
+    def __init__(self, held=(0, 0), moved=None):
+        super().__init__(jitter=0.0)
+        self.held = held
+        if moved is not None:
+            self.moved = moved
+
+    def record_stamped(self, _=None):
+        end = self.n + 160
+        ready = self.true_time(end)
+        if self.held[0] <= ready - self.t_dev < self.held[1]:
+            ready = self.t_dev + self.held[1]
+        time.sleep(max(0.0, ready - time.perf_counter()))
+        data = np.arange(self.n, end, dtype=np.float32) + 1000
+        t, self.n = self.true_time(end), end
+        return data, t
+
+
+def mark_tests():
+    """A mark is a promise: sound from after this moment."""
+    # 23. taken while the reader is held up, with sound from before it still
+    # on its way
+    dev = ClockedDevice(held=(0.3, 0.8))
+    mon = monitor_for(dev)
+    try:
+        mon.capture(0.1)
+        time.sleep(max(0.0, dev.t_dev + 0.7 - time.perf_counter()))
+        called = time.perf_counter()
+        mark = mon.mark()
+        x, _, t0, lo = mon.capture_span(0.2, start=mark, timeout=3.0)
+        late = t0 - called
+        assert lo == mark and -1e-6 < late < 0.05, f"marked {1000 * late:+.0f} ms from now"
+        assert np.array_equal(x, np.arange(lo, lo + x.size) + 1000.0)
+        # and with nothing held up it is the next sample, or all but
+        time.sleep(0.1)
+        called = time.perf_counter()
+        assert 0 <= dev.true_time(mon.mark()) - called < 0.03
+        # a source that has gone quiet altogether is not waited for longer
+        # than sound can have been held
+        with mon._cond:
+            total = mon._total
+            mon._blocks = type(mon._blocks)((e, t - 60.0, b) for e, t, b in mon._blocks)
+        assert mon.mark() - total <= 2 * SR
+    finally:
+        mon.stop()
+    print("marks: from this moment on, also while the reader is behind")
+
+
+def unplugged_tests():
+    """The default output is pulled out while a capture is waiting."""
+    import audio_capture as ac
+
+    class Pulled(ClockedDevice):
+        def __init__(self, level):
+            super().__init__(moved=self.check)
+            self.level, self.gone = level, False
+
+        def check(self):
+            if default[0] is None:
+                raise OSError("no default output just now")
+            return default[0] != self.level
+
+        def record_stamped(self, _=None):
+            if self.gone:
+                raise RuntimeError("Error 0x88890004")
+            data, t = super().record_stamped()
+            return 0 * data + self.level, t
+
+        def __exit__(self, *exc):
+            if self.gone:
+                raise RuntimeError("Error 0x88890004")      # as soundcard's does
+
+    opened, logs, default = [], [], [0.1]
+
+    def source():
+        opened.append(Pulled(default[0]))
+        return opened[-1], "hint"
+
+    # 24. Windows takes a moment to name the next one: the capture goes on there
+    saved, ac.UNPLUG_WAIT = ac.UNPLUG_WAIT, 1.0
+    mon = AudioMonitor("loopback", sr=SR, keep=30, source=source, log=logs.append)
+    try:
+        mon.capture(0.1)
+        got = []
+        t = threading.Thread(target=lambda: got.append(mon.capture(0.5, start=mon.mark())[0]))
+        t.start()
+        time.sleep(0.1)
+        default[0], opened[0].gone = None, True
+        time.sleep(0.3)
+        default[0] = 0.2
+        t.join(5)
+        assert got and np.allclose(got[0], 0.2) and len(opened) == 2, (got, len(opened))
+        assert mon.running() and len(logs) == 1 and "gone (Error 0x88890004)" in logs[0], logs
+        # with no other one to go to, it is an error, as before
+        ac.UNPLUG_WAIT = 0.2
+        opened[1].gone = True
+        try:
+            mon.capture(0.5, start=mon.mark(), timeout=3.0)
+            raise AssertionError("a failed device was not reported")
+        except RuntimeError as e:
+            assert "0x88890004" in str(e), e
+    finally:
+        mon.stop()
+        ac.UNPLUG_WAIT = saved
+    print("unplugged: the capture in hand goes on at the new default output")
+
+
+def com_test():
+    """soundcard first used on a thread that then ends still works from the
+    next one (Windows: COM went with the thread, "Error 0x800401f0")."""
+    import os
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        return
+    code = """
+import threading, audio_capture as ac
+got = []
+def look():
+    try:
+        got.append(type(ac.list_speakers()))
+    except Exception as e:
+        got.append(str(e))
+for _ in range(2):
+    t = threading.Thread(target=look)
+    t.start()
+    t.join()
+assert got[0] == got[1], got
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60,
+                   cwd=os.path.dirname(os.path.abspath(__file__)))
+    print("soundcard: usable from a second thread after the first has ended")
+
+
 def windows_source_tests():
     """Listen to on Windows opens a speaker's loopback through
     PlayoutRecorder; the host's microphone is opened as before."""
@@ -797,7 +1418,10 @@ def windows_source_tests():
 
     class Dev:
         def __init__(self, name, loopback=False):
-            self.name, self.loopback = name, loopback
+            self.name, self.loopback, self.id = name, loopback, "id of " + name
+
+        def recorder(self, samplerate, blocksize=None):
+            return FakeWasapi()
 
     speakers = [Dev("Speakers (Realtek(R) Audio)"), Dev("Headphones (Razer Nari)")]
     mics = [Dev("Microphone (Razer Nari)")]
@@ -813,8 +1437,15 @@ def windows_source_tests():
         assert isinstance(src, ac.LoopbackSource), src
         assert src.mic.loopback and src.name == "Speakers (Realtek(R) Audio)"
         assert "Realtek" in hint
+        # the default output is followed; a device picked by name is kept
+        moved = src.recorder(SR).moved
+        assert moved() is False
+        speakers.reverse()
+        assert moved() is True
+        speakers.reverse()
         src, _ = ac._open_source("loopback", "nari")
         assert isinstance(src, ac.LoopbackSource) and src.name == "Headphones (Razer Nari)"
+        assert src.recorder(SR).moved is None
         src, _ = ac._open_source("mic", "")
         assert not isinstance(src, ac.LoopbackSource) and src.name.startswith("Microphone")
     finally:

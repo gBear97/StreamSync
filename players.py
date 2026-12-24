@@ -15,13 +15,22 @@ truth read off the displayed frames):
 - A seek stalls playback by an amount no constant can stand for: 75 ms
   on a 1 s GOP, 250 ms on a 10 s GOP, three times that on a busy CPU. So
   every seek is checked once playback has restarted, and what is left is
-  removed by a rate trim (1.05x / 0.95x - accurate to ~10 ms, no stall,
-  and inaudible since the local copy is muted) rather than another seek.
-  The stall guess is learned from those checks.
+  removed by a rate trim (no stall, and inaudible since the local copy is
+  muted) rather than another seek. The stall guess is learned from those
+  checks.
+- A rate change shows in the picture 0.95 s late and all at once, as a
+  jump of the change times 0.95 s: a trim at a flat 5% jumped 47 ms, and
+  47 ms back. Trims climb and fall in steps of 0.5% now: no jump in them
+  over 15 ms from an MKV, 17-27 from an MP4, where several steps reach the
+  picture together. libvlc's own clock is on the new line at once, so a
+  film being trimmed is always known to be somewhere (_here).
 - Seek-based nudges went the wrong way: a +0.1 s nudge by set_time
   netted about -170 ms, the stale get_time() and the stall together
   outweighing it. Nudges are rate trims now - while playing: a paused
   film is stepped by an exact seek, as it has no stall to allow for.
+- A drive that stops answering for longer than libvlc has read ahead
+  leaves the film behind for good. The line it belongs on is held, and
+  the film brought back to it (_keep).
 """
 
 import base64
@@ -51,7 +60,9 @@ except Exception as e:  # missing libvlc.dll, bitness mismatch, etc.
 EMBED_STALL_GUESS = 0.10    # first guess at a seek's stall; learned after
 EXT_CMD_LEAD = 0.12         # fire external seeks this early (http + exec time)
 EXT_STALL_GUESS = 0.10
+EXT_ANSWER = 0.02           # VLC reads its position at most this long before it answers
 EXT_STATUS_STALE = 2.0      # VLC unheard this long: closed, hung or swamped
+EXT_BACK = 0.5              # its position back by this much: seeked, a stall only stops it
 # A first play can sit opening its file for a long time with nothing wrong:
 # macOS holding the open while it asks whether StreamSync may use the
 # film's folder (Downloads, Desktop, Documents, an external drive), a disk
@@ -59,17 +70,45 @@ EXT_STATUS_STALE = 2.0      # VLC unheard this long: closed, hung or swamped
 # and tells its caller after SLOW_START so the status can say why.
 START_TIMEOUT = 60.0
 SLOW_START = 3.0
-TRIM_RATE = 0.05            # trims run at 1 +- this
-TRIM_MAX = 0.6              # errors up to this are trimmed; beyond, re-seeked
-# Close enough - leave it. A fifth of a film frame: at 20 ms a sync could
-# land half a frame out and stay there, and a correction smaller than that
-# (the film window's own delay, 13 ms on a 144 Hz screen) was never made.
-SETTLE_TOL = 0.008
+# A trim's speed is stepped up to a size that fits the error and down again,
+# each step a jump of 0.95 s times its height in the picture (_trim). At 0.5%
+# every 0.05 s no jump measured over 15 ms from an MKV, 5-8 of it the
+# measurement's; 1% steps gave 20-30, 2% steps 35 and late frames. (An MP4's
+# picture takes them about 0.25 s at a time: 17-27 ms, under one frame of it.)
+TRIM_STEP = 0.005
+TRIM_TICK = 0.05
+TRIM_RATE = 0.06            # the most a trim runs off 1x,
+TRIM_SIZED = 0.6            # ...and the error over this many seconds, if less:
+TRIM_SLOWEST = 0.004        # a 10 ms trim at 5% put the picture 25 ms past the line
+TRIM_LAST = 0.2             # at least this long at the slowest, to end on
+TRIM_DONE = 0.0003          # reckoned this near, a trim is over
+TRIM_MAX = 0.35             # a playing film is trimmed this far; beyond, seeked
+# ...and one that a seek has just put this far off (its picture has jumped
+# already) is seeked once more: from 0.15 s that is the quicker, 3.9 s to
+# settle in the middle case against 4.7 on a 10 s GOP. It mostly lands nearer,
+# 50 ms off in the middle case against 110, going by the stall the first one
+# met (_correct says when it does not).
+SEEK_AGAIN = 0.15
+EASE_MAX = 0.6              # ...but ease() never seeks: up to this
+# Close enough - leave it. At 8 ms the landings inside it stayed where they
+# fell (sd 4.9 ms, up to 8.0).
+SETTLE_TOL = 0.002
 # A nudge is made whatever its size, down to this: close enough is for where
-# a seek lands, not for a move asked for - a sync's own 7.9 ms correction,
-# under SETTLE_TOL, left the film where it was.
+# a seek lands, not for a move asked for.
 NUDGE_MIN = 0.001
-RATE_SETTLE = 1.3           # libvlc applies a rate change ~1 s late
+SAME_LINE = 0.002           # a sync this near the one still settling is the same one
+EASE_BAND = 0.02            # a trim this small is an easing(): in step all along
+PASSES = 4                  # trims in a row before the rest is left to _keep
+# Seeks in a row, likewise; past PASSES of them anything within EASE_MAX is
+# trimmed. Stopped after four, 2 syncs of 38 on a clip of varying frame rate
+# ended 0.5 s off, and every one on a drive waking up slowly 2 s off.
+SEEKS = 8
+RATE_SETTLE = 1.0           # the picture shows a rate change 0.95 s late (sd 0.05)
+HOLD_EVERY = 1.0            # s between looks that the film is still on its line
+HOLD_TOL = 0.008            # out by more on two of them, it is brought back
+HOLD_FAR = 15.0             # further is not a drive's stall (8 s of one: 3.9 s): let go
+HOLD_SEEK_EVERY = 20.0      # s between such seeks: they are reads too, on a slow drive
+HOLD_LATE = 0.05            # ...plus what this program's own threads run late by, up to this
 # A seek's playback is waited for this long before the correction gives
 # up. A first sync on a film that has not played - a 48 GB UHD remux, on the
 # 2026-11-04 live test - took about 3.4 s to play on from its seek; the old
@@ -78,6 +117,8 @@ RATE_SETTLE = 1.3           # libvlc applies a rate change ~1 s late
 SEEK_SETTLE = 15.0
 SLOW_SEEK = 2.0
 CLOCK_EVENTS = 4
+CLOCK_SAME = 0.02           # an event not advancing, yet this near the estimate: a repeat
+CLOCK_BEHIND = 0.4          # an event this far behind it: playback stalled (late ones: 0.2)
 EXT_PORT = 9723             # legacy default; ExternalPlayer picks an ephemeral port
 EXT_PASSWORD = None         # legacy symbol; ExternalPlayer generates a random secret
 # Both are made up once and then kept: the controller hands back the pair
@@ -141,13 +182,31 @@ class PlaybackClock:
     delivered 15-200 ms late. Cleared on every seek, pause and rate
     change; a seek's own immediate echo (libvlc reports the target
     before playback has moved) is ignored.
+
+    An event that does not advance used to clear it too, as a stall. On
+    three real nights the film's clock was then unreadable on 18-40% of the
+    checks, the film playing on all the while. Of the clips made to look for
+    such events only one kind has them: an MKV whose playing sound ends
+    before its picture. libvlc's time stands still from there, the film
+    playing on, and nothing here can tell where it is. Whether that was it on
+    those nights is not known, so they are counted (tally), and one alone is
+    passed over: only two running, or one far behind the estimate, say that
+    playback stopped.
     """
 
-    def __init__(self):
+    def __init__(self, keep=CLOCK_EVENTS):
         self._lock = threading.Lock()
+        self._keep = keep
         self._obs = []
         self._ignore = None
+        self._skip = 0
+        self._odd = 0               # events not advancing, running
         self.rate = 1.0
+        self._tally = self._no_events()
+
+    @staticmethod
+    def _no_events():
+        return {"events": 0, "repeats": 0, "behind": 0, "cleared": 0, "worst": 0.0}
 
     def reset(self, ignore=None, rate=None, skip=0):
         """Forget what was observed. `ignore` drops the one report equal to
@@ -157,23 +216,45 @@ class PlaybackClock:
             self._obs = []
             self._ignore = ignore
             self._skip = skip
+            self._odd = 0
             if rate is not None:
                 self.rate = rate
+
+    def _estimate(self, at):
+        return max(p - self.rate * t for t, p in self._obs) + self.rate * at
 
     def observe(self, pos, at):
         with self._lock:
             if self._ignore is not None and abs(pos - self._ignore) < 0.002:
                 self._ignore = None
                 return
-            if getattr(self, "_skip", 0) > 0:
+            if self._skip > 0:
                 self._skip -= 1
                 return
-            if self._obs and pos <= self._obs[-1][1] + 0.001:
-                # not advancing: playback is stalled or restarting, and
-                # whatever was seen before it says nothing about now
-                self._obs = []
+            self._tally["events"] += 1
+            if self._obs:
+                behind = self._estimate(at) - pos
+                still = pos <= self._obs[-1][1] + 0.001
+                if still and behind < CLOCK_SAME:
+                    # the last event over again, at once: true, and no news
+                    self._tally["repeats"] += 1
+                    return
+                if still:
+                    self._odd += 1
+                    self._tally["behind"] += 1
+                    self._tally["worst"] = max(self._tally["worst"], behind)
+                else:
+                    self._odd = 0
+                if behind > CLOCK_BEHIND or self._odd >= 2:
+                    # playback stalled or was restarted, and whatever was
+                    # seen before says nothing about now
+                    self._obs = []
+                    self._odd = 0
+                    self._tally["cleared"] += 1
+                elif still:
+                    return
             self._obs.append((at, pos))
-            del self._obs[:-CLOCK_EVENTS]
+            del self._obs[:-self._keep]
 
     def count(self):
         with self._lock:
@@ -182,31 +263,91 @@ class PlaybackClock:
     def position(self, at=None):
         at = time.perf_counter() if at is None else at
         with self._lock:
-            if not self._obs:
-                return None
-            off = max(p - self.rate * t for t, p in self._obs)
-            return off + self.rate * at
+            return self._estimate(at) if self._obs else None
+
+    def tally(self):
+        """What came in since this was last asked: events, how many repeated
+        the one before or fell behind the estimate without advancing (and
+        the worst of those, in seconds), and how often that cleared it."""
+        with self._lock:
+            got, self._tally = self._tally, self._no_events()
+        return got
+
+
+def _vlc_rate(speed):
+    """The rate libvlc 3 will really run at when asked for `speed` off 1x
+    (+0.02 is 2% fast). It keeps a rate as the whole number 1000/rate, so
+    only steps of about 0.1% exist."""
+    return 1000.0 / int(round(1000.0 / (1.0 + speed)))
+
+
+def _ask_rate(rate):
+    """What to ask libvlc for to get `rate`, one of _vlc_rate's: its whole
+    number is cut off, not rounded, so a rate a hair under a step is played
+    at the next one (0.9999 asked, 0.999 played). Asked a little inside."""
+    return 1.0 if rate == 1.0 else 1000.0 / (round(1000.0 / rate) + 0.02)
+
+
+def _trim_speed(left, speed, cap, step, tick):
+    """How far off 1x to run for the next `tick` seconds of a trim, with
+    `left` seconds still to go (+ to run ahead) and `speed` the rate now.
+
+    Up by a `step` a tick to `cap`, held, and down again so that the last
+    step comes as `left` runs out; TRIM_LAST at the slowest closes it. Also
+    from a trim already running, either way: its line may have moved."""
+    way = 1.0 if left > 0 else -1.0
+    now = speed * way
+    # the speed from which steps down cover what is left: step*tick*(1+2+..n)
+    far = max(0.0, abs(left) - TRIM_SLOWEST * TRIM_LAST)
+    brake = step * (math.sqrt(0.25 + 2.0 * far / (step * tick)) - 0.5)
+    want = min(cap, now + step, max(brake, TRIM_SLOWEST))
+    return way * max(want, now - step)
 
 
 class _ClosedLoop:
-    """Put playback on a line - "at T at time c, then 1x" - and see that it
-    gets there: seek (or trim, if already close), measure once playback
-    has settled, trim what is left. One correction runs at a time; a new
-    goal or a pause cancels it. Subclasses provide _clk,
-    _seek_line(guess, line, gen) and _set_rate(r)."""
+    """Put playback on a line - "at T at time c, then 1x" - see that it gets
+    there, and keep it there: seek (or trim, if already close), measure once
+    playback has settled, trim what is left; then look once a second that
+    the film is still on it. Subclasses provide _clk, _seek_line(guess, job),
+    _set_rate(rate) and _plays().
+
+    One thread does that per line (_work), under a job number: a cancel, or
+    a goal too far off to trim to, ends the job, and whatever that thread
+    was about to do is checked against the number and sent under one lock
+    (_rate_lock), so nothing of an old job lands after a new command. A goal
+    a small way from the line being worked toward only moves the line: the
+    thread goes on to the new one."""
 
     _async_seek = False
+    _tol = SETTLE_TOL           # close enough: left alone
+    _looks = 2                  # observations a reading of the clock needs,
+    _land_looks = 2             # ...and the first one, where a seek landed
+    _keep_events = CLOCK_EVENTS
+    _hold_tol, _hold_far = HOLD_TOL, HOLD_FAR
+    _step, _tick = TRIM_STEP, TRIM_TICK
+    _seek_again = SEEK_AGAIN
 
     def _init_loop(self, stall_guess):
-        self._clk = PlaybackClock()
+        self._clk = PlaybackClock(self._keep_events)
         self._stall = stall_guess
-        self._gen = 0
+        self._gen = 0               # epoch()
+        self._job = 0               # the thread that may move playback
         self._line = None           # (T, c): belongs at T + (now - c)
+        self._exact = False         # the line is a nudge's: under _tol too
+        self._eased = False         # the line is ease()'s: trimmed to, not seeked
         self._working = False
-        self._trimming = False
+        self._trimming = False      # the rate is off 1x
+        self._run = None            # (position, when, rate) through a trim
+        self._seek_due = False      # a seek is to come: playback is where it was
+        self._easing = False        # what is working is a small trim
         self._paused_at = None      # where the last paused nudge put playback
+        self._returns = 0           # times _keep brought playback back
+        self._unread = {"reads": 0, "not playing": 0, "not settled": 0}
         self._loop_lock = threading.Lock()
-        self._rate_lock = threading.Lock()
+        # Held while a job's number is checked and its command sent, and by
+        # whatever replaces the job. Never slept under. (Re-entrant: seek()
+        # and pause() cancel and send as one step.)
+        self._rate_lock = threading.RLock()
 
     def _desired(self, at, line=None):
         if line is None:
@@ -214,59 +355,171 @@ class _ClosedLoop:
         T, c = line
         return T + (at - c)
 
+    def _here(self, at, need=2):
+        """Playback's position at `at`, or None if it is not known (from
+        `need` observations: one alone may be 0.2 s late).
+
+        Through a trim it is reckoned: the position the trim started from,
+        and the rates since. On real libvlc that is right to about 1 ms
+        (64 trims of 10 to 150 ms), and it is what its own time events say
+        from the moment of each change; the picture follows RATE_SETTLE
+        later. While a trim runs, the picture is off it by the trim's speed
+        times that: 0.02 s for a move of 10 ms, 0.055 at the most."""
+        run = self._run
+        if run is not None:
+            pos, since, rate = run
+            return pos + rate * (at - since)
+        return self._clk.position(at) if self._clk.count() >= need else None
+
+    def _reading(self):
+        """clock(): (position, now), or None, and why not is counted."""
+        self._unread["reads"] += 1
+        if not self._plays():
+            self._unread["not playing"] += 1
+            return None
+        now = time.perf_counter()
+        here = self._here(now)
+        if here is None:
+            self._unread["not settled"] += 1
+            return None
+        return here, now
+
+    def clock_notes(self):
+        """A line for the log on how the player's clock did since this was
+        last asked, or "" when nothing was odd. Cheap: for a controller to
+        call every few minutes, so that a night on which clock() kept
+        answering None says why."""
+        got, unread = self._clk.tally(), self._unread
+        self._unread = {"reads": 0, "not playing": 0, "not settled": 0}
+        # (a read or two after each seek or resume is as it should be)
+        if not (got["repeats"] or got["behind"] or got["cleared"]
+                or unread["not settled"] > 0.03 * unread["reads"]):
+            return ""
+        return (f"player clock: {got['events']} time events, {got['repeats']} said twice, "
+                f"{got['behind']} not advancing (worst {got['worst'] * 1000:.0f} ms behind), "
+                f"history dropped {got['cleared']} times; unreadable on "
+                f"{unread['not settled']} of {unread['reads']} reads"
+                + (f", {unread['not playing']} more while not playing"
+                   if unread["not playing"] else ""))
+
+    def epoch(self):
+        """A number that changes with every move, pause, seek, load and
+        toggle. A decision about where the film belongs takes a moment to
+        reach - a look is judged, a search runs - and is about the film as
+        it was then: sync_seek and ease given the epoch read beforehand do
+        nothing once it has changed (the user pressed Space meanwhile, and
+        a film moved all the same would play on under him). Bringing the
+        film back to the line it was given (_keep) does not change it:
+        where the film belongs has not."""
+        return self._gen
+
     def _cancel(self):
         with self._rate_lock:
             with self._loop_lock:
                 self._gen += 1
-                self._line = None
-                self._working = False
+                self._job += 1
+                self._line = self._run = None
+                self._working = self._easing = self._seek_due = False
                 self._paused_at = None
                 trimming, self._trimming = self._trimming, False
             if trimming:
                 self._set_rate(1.0)
 
-    def goto(self, target, at, exact=False):
+    def goto(self, target, at, exact=False, epoch=None):
         """Playback should be at `target` at perf_counter() time `at`, and
         run at 1x from there. Returns at once; the check runs behind.
-        exact (a nudge): get there even from under SETTLE_TOL away."""
+        exact (a nudge): get there even from under SETTLE_TOL away.
+        False if `epoch` was given and is no longer epoch()."""
         now = time.perf_counter()
         want = target + (now - at)
         with self._rate_lock:
             with self._loop_lock:
-                if (not exact and self._working and self._line is not None
-                        and abs(self._desired(now) - want) < 0.05):
-                    return                # already on its way there
+                if epoch is not None and epoch != self._gen:
+                    return False
+                moved = None
+                if self._working and self._line is not None:
+                    moved = want - self._desired(now)
+                    if not exact and abs(moved) < SAME_LINE:
+                        return True           # already on its way there
+                # Not measurable while a seek plays on, or not yet sent (VLC's
+                # waits for a whole second): then it will land about on the
+                # old line, however far that is from this one. Gone by where
+                # the film still was, a viewer's goals, once a second and
+                # 15 ms apart by a coarse clock, each started that wait
+                # again: 7 s to a first seek.
+                here = None if self._seek_due else self._here(now)
+                off = moved if here is None else here - want
+                near = (off is not None and abs(off) <= TRIM_MAX
+                        or moved is not None and abs(moved) <= EASE_BAND)
                 self._gen += 1
-                gen = self._gen
-                line = (want, now)
-                self._line = line
-                self._working = True
+                self._line = (want, now)
+                self._exact, self._eased = exact, False
+                self._easing = False
                 self._paused_at = None
+                if self._working and near:
+                    # What runs goes on to this line. Started over, every
+                    # small move that came during a trim was a seek - ten in
+                    # one host's nudge, for a viewer - and a sync 40 ms from
+                    # one still settling was dropped, the film left 41 ms off.
+                    return True
+                job = self._start()
                 trimming, self._trimming = self._trimming, False
+                self._seek_due = not near
+                if not near:
+                    self._run = None
             if trimming:
                 self._set_rate(1.0)
-        if trimming:
-            cur = None                     # mid-transition: not measurable
-        else:
-            cur = self._clk.position(now) if self._clk.count() >= 2 else None
-        err = None if cur is None else cur - want
-        if err is not None and abs(err) <= TRIM_MAX:
-            guess, do_seek = None, False
-        else:
-            guess = self._stall
-            if self._async_seek:
-                do_seek = True
-            else:
-                self._seek_line(guess, line, gen)
-                do_seek = False
-        threading.Thread(target=self._correct,
-                         args=(gen, line, guess, err, exact, do_seek),
-                         daemon=True).start()
+        self._spawn_work(job, seek=not near)
+        return True
+
+    def ease(self, target, at, epoch):
+        """goto by a rate trim or not at all: how a film that plays in step
+        is kept there. Never a seek, never a start: False, with nothing
+        done, if epoch() has moved on from `epoch`, a correction is running,
+        or playback is not measured or further than EASE_MAX away."""
+        now = time.perf_counter()
+        want = target + (now - at)
+        with self._loop_lock:
+            if epoch != self._gen or self._working:
+                return False
+            here = self._here(now)
+            if here is None or abs(here - want) > EASE_MAX:
+                return False
+            self._gen += 1
+            self._line = (want, now)
+            self._exact = self._eased = True
+            self._paused_at = None
+            job = self._start()
+            self._easing = True
+        self._spawn_work(job)
+        return True
+
+    def _start(self):
+        """A new job, with _loop_lock held."""
+        self._job += 1
+        self._working = True
+        return self._job
+
+    def _spawn_work(self, job, seek=False):
+        sought = None
+        if seek and not self._async_seek:
+            guess, seek = self._stall, False
+            line = self._seek_line(guess, job)
+            if line is None:
+                return                  # already replaced
+            sought = guess, line
+        threading.Thread(target=self._work, args=(job, sought, seek), daemon=True).start()
 
     def settling(self):
         """A goto's corrections are still running: the position is on its
         way to the line, not on it."""
         return self._working
+
+    def easing(self):
+        """What settling() reports is a small trim - ease()'s, or the end of
+        a goto's: playback is within a few hundredths of a second of the
+        line (heading) all along."""
+        return self._working and self._easing
 
     def heading(self, at):
         """Where the line a goto is still working toward puts playback at
@@ -279,124 +532,335 @@ class _ClosedLoop:
                 return None
             return self._desired(at)
 
-    def _current(self, gen):
-        return self._gen == gen
+    def _current(self, job):
+        return self._job == job
 
-    def _wait(self, gen, seconds):
+    def _wait(self, job, seconds):
         end = time.perf_counter() + seconds
         while time.perf_counter() < end:
-            if not self._current(gen):
+            if not self._current(job):
                 return False
             time.sleep(min(0.05, max(0.0, end - time.perf_counter())))
-        return self._current(gen)
+        return self._current(job)
 
-    def _settle(self, gen, timeout=3.0, events=2):
+    def _settle(self, job, timeout=3.0, looks=None):
+        """Wait for playback to be measurable; False if it is not to be."""
         end = time.perf_counter() + timeout
         while time.perf_counter() < end:
-            if not self._current(gen):
+            if not self._current(job):
                 return False
-            if self._clk.count() >= events:
+            if self._clk.count() >= (looks or self._looks):
                 return True
             time.sleep(0.02)
         return False
 
-    def _error(self, line=None):
+    def _off(self, line):
+        """How far playback is ahead of `line`, or None if not measurable."""
         now = time.perf_counter()
-        pos = self._clk.position(now)
-        if pos is None:
-            return None
-        if line is None:
-            with self._loop_lock:
-                line = self._line
-            if line is None:
-                return None
-        return pos - self._desired(now, line)
+        here = self._here(now)
+        return None if here is None else here - self._desired(now, line)
 
-    def _correct(self, gen, line, seek_guess, err, exact=False, do_seek=False):
+    def _work(self, job, sought, seek):
+        """A line's thread: playback put on it, then kept on it."""
         try:
-            for _ in range(4):
-                if do_seek:
-                    do_seek = False
-                    if not self._current(gen):
-                        return
-                    self._seek_line(seek_guess, line, gen)
-                    if not self._current(gen):
-                        return
-                if seek_guess is not None:
-                    began = time.perf_counter()
-                    if not self._settle(gen, timeout=SEEK_SETTLE):
-                        return
-                    waited = time.perf_counter() - began
-                    if waited > SLOW_SEEK:
-                        import diagnostics
-                        diagnostics.log(f"player: a seek took {waited:.1f} s to play on "
-                                        f"(stall guess {self._stall:.2f} s)")
-                    err = self._error(line)
-                    if err is None:
-                        return
-                    if abs(err) < 1.5:
-                        # landed at guess - stall: learn the stall
-                        measured = seek_guess - err
-                        self._stall = min(2.0, max(0.0, 0.6 * self._stall
-                                                   + 0.4 * measured))
-                    seek_guess = None
-                # a nudge's first correction is made down to NUDGE_MIN; after
-                # it, as for any goto, close enough is SETTLE_TOL
-                close, exact = (NUDGE_MIN if exact else SETTLE_TOL), False
-                if not self._current(gen) or abs(err) <= close:
-                    return
-                if abs(err) > TRIM_MAX:
-                    seek_guess = self._stall
-                    self._seek_line(seek_guess, line, gen)
-                    if not self._current(gen):
-                        return
-                    continue
-                # ahead (err > 0): run slow; behind: run fast
-                rate = 1.0 - TRIM_RATE if err > 0 else 1.0 + TRIM_RATE
-                with self._rate_lock:
-                    with self._loop_lock:
-                        if not self._current(gen):
-                            return
-                        self._trimming = True
-                    self._set_rate(rate)
-                if not self._wait(gen, abs(err) / TRIM_RATE):
-                    return                 # cancelled: _cancel reset the rate
-                with self._rate_lock:
-                    with self._loop_lock:
-                        if not self._current(gen):
-                            return
-                        self._trimming = False
-                    self._set_rate(1.0)
-                if not self._wait(gen, RATE_SETTLE):
-                    return
-                self._clk.reset()          # events in the transition are off
-                if not self._settle(gen):
-                    return
-                err = self._error(line)
-                if err is None:
-                    return
+            self._keep(job, self._correct(job, sought, seek))
         finally:
             with self._rate_lock:
                 with self._loop_lock:
-                    reset_rate = self._gen == gen and self._trimming
-                    if self._gen == gen:
-                        self._working = False
+                    mine = self._current(job)
+                    reset_rate = mine and self._trimming
+                    if mine:
                         self._trimming = False
+                        self._rest()
                 if reset_rate:
                     try:
                         self._set_rate(1.0)
                     except Exception:
                         pass
 
-    def nudge(self, delta):
-        """Shift playback by `delta` seconds against where it is heading."""
-        now = time.perf_counter()
+    def _rest(self):
+        """A correction is over, with _loop_lock held. What is seen counts
+        again, not what was reckoned: left set, _run had clock() say that a
+        film 2 s behind was on its line, for good."""
+        self._working = self._easing = self._seek_due = False
+        self._run = None
+
+    def _correct(self, job, sought=None, seek=False):
+        """Bring playback to the line, and say whether it got there. sought:
+        (guess, line) of a seek that has been sent; seek: send one first."""
+        line, met, seeks, trims = None, None, 0, 0
+        while True:
+            far = TRIM_MAX if seeks < PASSES else EASE_MAX
+            if seek:
+                # Aimed with all of the stall that the last one met. Most of a
+                # long one is decoding up from the last keyframe, so when the
+                # next keyframe comes in between, this lands up to 0.9 s ahead
+                # (5 syncs of 12 on a 4K film) - for half a second: the one
+                # after is near then. With the usual stall, or halfway to it,
+                # neither is near, and what is left takes a long trim: over 10
+                # such syncs the film stayed within 50 ms from 2.5 s on this
+                # way, 5.5 halfway, and 6.4 with the usual one (5 syncs).
+                seek, guess = False, self._stall if met is None else met
+                sent = self._seek_line(guess, job)
+                if sent is None:
+                    return False
+                sought = guess, sent
+            if sought is not None:
+                (guess, sent), sought = sought, None
+                seeks += 1
+                if seeks == 1:
+                    far = self._seek_again
+                began = time.perf_counter()
+                if not self._settle(job, SEEK_SETTLE, self._land_looks):
+                    break
+                waited = time.perf_counter() - began
+                if waited > SLOW_SEEK:
+                    import diagnostics
+                    diagnostics.log(f"player: a seek took {waited:.1f} s to play on "
+                                    f"(stall guess {self._stall:.2f} s)")
+                landed = self._off(sent)
+                if landed is not None and -1.5 < landed < guess + 0.5:
+                    # landed at guess - stall: learn the stall
+                    met = min(2.0, max(0.0, guess - landed))
+                    self._stall = 0.6 * self._stall + 0.4 * met
+                    if abs(landed) <= 2 * self._tol:
+                        self._settle(job)   # near enough to stay: a full reading
+            with self._loop_lock:
+                if not self._current(job):
+                    return False
+                if self._line is not line:
+                    # moved: a goal of its own
+                    line, seeks, trims = self._line, min(seeks, 1), 0
+                off = self._off(line)
+                if off is None:
+                    break
+                # a nudge's first correction is made down to NUDGE_MIN; after
+                # it, as for any goto, close enough is _tol
+                close, self._exact = (NUDGE_MIN if self._exact else self._tol), False
+                there = abs(off) <= close
+                seek = abs(off) > far and not self._eased
+                if there or (seeks >= SEEKS if seek else trims >= PASSES):
+                    self._rest()
+                    return there
+                self._easing = abs(off) <= EASE_BAND or (self._eased and self._easing)
+                self._seek_due = seek
+            if not seek:
+                trims += 1
+                if not (self._trim(job) and self._arrive(job)):
+                    break
         with self._loop_lock:
-            base = self._desired(now) if (self._working and self._line) else None
-        if base is None:
-            base = self._clk.position(now) if self._clk.count() else self.time()
-        if base is not None:
-            self.goto(base + delta, now, exact=True)
+            if self._current(job):
+                self._rest()
+        return False
+
+    def _trim(self, job):
+        """Run a little fast or slow until playback is on the line, wherever
+        that is moved meanwhile; False if the job ended first.
+
+        A rate change shows in the picture all at once, about 0.95 s late,
+        as a jump of the change times that (what was queued before it keeps
+        its times): 47 ms for the 5% that every trim once used, a frame
+        dropped, and 47 ms back at its end. So the rate goes up and down in
+        steps of TRIM_STEP, none of which shows, and only as high as the
+        size of the error calls for."""
+        line = cap = last = None
+        speed, rate, tick = 0.0, 1.0, self._tick
+        while True:
+            with self._rate_lock:
+                with self._loop_lock:
+                    if not self._current(job):
+                        return False
+                    now = time.perf_counter()
+                    here = self._here(now)
+                    if here is None:
+                        return False
+                    left = self._desired(now) - here
+                    if self._line is not line:
+                        line = self._line
+                        cap = min(TRIM_RATE, max(TRIM_SLOWEST, abs(left) / TRIM_SIZED))
+                    done = abs(left) < TRIM_DONE and abs(speed) <= 1.5 * self._step
+                    if last is not None:
+                        # a sleep runs long on a busy machine (by 20-50 ms
+                        # here, 60 on a Mac): steps down that took longer
+                        # than reckoned carried it 10 ms past the line
+                        tick = max(self._tick, 0.8 * tick + 0.2 * min(0.25, now - last))
+                    last = now
+                    step = self._step * min(2.0, tick / self._tick)
+                    want = 0.0 if done else _trim_speed(left, speed, cap, step, tick)
+                    new = _vlc_rate(want)
+                    self._trimming = new != 1.0
+                    self._run = here, now, rate
+                if new != rate:
+                    self._set_rate(new)
+                    with self._loop_lock:
+                        if self._current(job):
+                            sent = time.perf_counter()
+                            self._run = here + rate * (sent - now), sent, new
+                speed, rate = new - 1.0, new
+            if done:
+                return True
+            wait = self._tick
+            if left * speed > 0:
+                there = left / speed
+                if there < wait or abs(left) <= 1.5 * TRIM_SLOWEST * TRIM_LAST:
+                    wait = there                # the last stretch, in one
+            if not self._wait(job, wait):
+                return False                    # cancelled: _cancel reset the rate
+
+    def _arrive(self, job):
+        """After a trim: wait until the picture shows it, then hand over
+        from the reckoned position to the measured one. False if the job
+        ended first; True at once if the line has moved, to trim on."""
+        line, end = self._line, time.perf_counter() + RATE_SETTLE
+        while time.perf_counter() < end:
+            if not self._current(job):
+                return False
+            if self._line is not line:
+                return True
+            time.sleep(min(0.05, max(0.0, end - time.perf_counter())))
+        self._settle(job)
+        now = time.perf_counter()
+        seen, reckoned = self._clk.position(now), self._here(now)
+        if seen is None or reckoned is None or abs(seen - reckoned) > self._tol:
+            # Not where the trim should have put it: the drive stalled under
+            # it, or what was seen is from before the change. Fresh ones.
+            with self._rate_lock:
+                if not self._current(job):
+                    return False
+                self._clk.reset()
+            self._settle(job)
+        with self._loop_lock:
+            if not self._current(job):
+                return False
+            if self._line is line:
+                self._run = None
+        return True
+
+    def _keep(self, job, there):
+        """Look once a second that playback is still on its line, and bring
+        it back when it is not. there: whether it has been on it.
+
+        libvlc plays on from where a drive that stopped answering left it:
+        reads blocked for 4 s left the film 177 ms behind for good, 6 s 2.4 s,
+        8 s 3.9 s, with clock() saying so and nobody asking. Off by _hold_tol
+        on two looks running is taken for that. It is the line's own thread
+        that looks: there is one only while there is a line, so nothing is
+        watched, and nothing runs, for a film the user has paused, moved or
+        closed (each of those cancels the line), and a line drawn by goto or
+        ease is by construction the one it holds. A call from the
+        controller's loops would need all of them to make it, in and out of
+        a watch party, and stops with whichever is waiting on something."""
+        import diagnostics
+        since = time.perf_counter()
+        out, sought = 0, float("-inf") if there else since
+        while True:
+            late = 0.0
+            for _ in range(4):
+                nap = time.perf_counter()
+                time.sleep(HOLD_EVERY / 4)
+                late = max(late, time.perf_counter() - nap - HOLD_EVERY / 4)
+            if not self._current(job):
+                return
+            if self._users_own(since):
+                with self._loop_lock:
+                    if self._current(job):
+                        self._line = None
+                diagnostics.log("player: the film was paused, moved or put at another speed "
+                                "in the player's own window - left so")
+                return
+            off = None
+            if self._plays() and self._clk.count() >= self._looks:
+                with self._loop_lock:
+                    if not self._current(job):
+                        return
+                    off = self._off(self._line)
+            # Time events wait for their turn among this program's threads as
+            # this one does: with four of them computing, a film on its line
+            # read 17 ms behind, and was moved
+            if off is None or abs(off) <= self._hold_tol + min(late, HOLD_LATE):
+                out, there = 0, there or off is not None
+                continue
+            out += 1
+            if out < 2:
+                continue
+            now, far = time.perf_counter(), abs(off) > TRIM_MAX
+            if there and (abs(off) > self._hold_far or (far and off > 0)):
+                # no stall: the PC slept, or something else moved the film.
+                # (Where it has not been on its line yet, it is where the last
+                # seek of this loop's own put it.)
+                with self._loop_lock:
+                    if self._current(job):
+                        self._line = None
+                diagnostics.log(f"player: the film is {off:+.1f} s from its line - left there")
+                return
+            if far and now - sought < HOLD_SEEK_EVERY:
+                continue                # a drive this slow: seeks only add to it
+            with self._loop_lock:
+                if not self._current(job):
+                    return
+                self._working, self._seek_due = True, far
+                self._easing = abs(off) <= EASE_BAND
+                self._eased = self._eased and not far
+            self._returns += 1
+            if self._returns <= 5 or self._returns % 20 == 0:
+                why = "nothing had moved it" if there else "its seeks had left it there"
+                diagnostics.log(f"player: the film was {abs(off) * 1000:.0f} ms "
+                                f"{'ahead of' if off > 0 else 'behind'} its line and {why} "
+                                "(a drive slow to answer?) - "
+                                f"{'seeking' if far else 'trimming'} back"
+                                + (f", time {self._returns}" if self._returns > 1 else ""))
+            out = 0
+            if far:
+                sought = now
+            there = self._correct(job, seek=far)
+            since = time.perf_counter()
+
+    def _users_own(self, since):
+        """Playback was moved or paused past this module, by the user in a
+        player window of its own, at some time after `since`: not to be
+        undone."""
+        return False
+
+    def nudge(self, delta):
+        """Shift playback by `delta` seconds.
+
+        Playing: a trim or a seek, against where it is heading or the line it
+        is on. The loop leaves a film up to _tol off its line (25 ms on
+        external VLC), and that is not built upon: presses add up to what was
+        pressed. So a difference measured against clock() is not for here: it
+        would be made twice, a film 20 ms ahead ending 20 ms behind. The
+        place it was worked out from goes to sync_seek() or ease().
+
+        Paused: an exact seek from where the last paused step put it. The
+        loop's seek adds the learned stall guess (0.1 s, learned up to 2 s),
+        which suits a playing film and not a paused one: a one-frame step
+        back landed 0.06 s *ahead*, and the offset no longer said where the
+        picture was."""
+        with self._rate_lock:           # or of two at once, one is lost
+            if not self.is_playing():
+                base = self._paused_at
+                if base is None:
+                    base = self.time()
+                if base is None:
+                    return              # never started: nothing to step
+                target = max(0.0, base + delta)
+                # seek() cancels the loop, which clears _paused_at, so it is
+                # set after: quick presses step on from here, not from a time
+                # that has not caught up with the last one
+                self.seek(target)
+                self._paused_at = target
+                return
+            now, base = time.perf_counter(), None
+            with self._loop_lock:
+                if self._line is not None:
+                    base = self._desired(now)
+                    here = self._here(now)
+                    if not self._working and (here is None or abs(here - base) > self._hold_tol):
+                        base = here     # it has slipped off it: from where it is
+            if base is None:
+                base = self._clk.position(now) if self._clk.count() else self.time()
+            if base is not None:
+                self.goto(base + delta, now, exact=True)
 
 
 def _why_no_vlc():
@@ -523,22 +987,27 @@ class EmbeddedPlayer(_ClosedLoop):
         self.has_media = False
         return self
 
-    def _seek_line(self, guess, line=None, gen=None):
-        if gen is not None and not self._current(gen):
-            return
-        if line is None:
+    def _plays(self):
+        return bool(self.mp.is_playing())
+
+    def _seek_line(self, guess, job):
+        """Seek to where the line will be once playback has restarted,
+        `guess` seconds from now. The line that was, or None if `job` is no
+        longer the one that may."""
+        with self._rate_lock:
             with self._loop_lock:
-                line = self._line
-            if line is None:
-                return
-        t = max(0.0, self._desired(time.perf_counter(), line) + guess)
-        ms = int(round(t * 1000))
-        self._clk.reset(ignore=ms / 1000.0)
-        self.mp.set_time(ms)
+                if not self._current(job):
+                    return None
+                line, self._run, self._seek_due = self._line, None, False
+            t = max(0.0, self._desired(time.perf_counter(), line) + guess)
+            ms = int(round(t * 1000))
+            self._clk.reset(ignore=ms / 1000.0)
+            self.mp.set_time(ms)
+        return line
 
     def _set_rate(self, rate):
         self._clk.reset(rate=rate)
-        self.mp.set_rate(rate)
+        self.mp.set_rate(_ask_rate(rate))
 
     def attach_tk(self, win_id):
         """Render into the Tk widget with this winfo_id() (macOS).
@@ -594,7 +1063,7 @@ class EmbeddedPlayer(_ClosedLoop):
         self._paused_at = None      # a new film: no paused step to go on from
         self.has_media = True
 
-    def ensure_playing(self, timeout=START_TIMEOUT, waiting=None):
+    def ensure_playing(self, timeout=START_TIMEOUT, waiting=None, epoch=None):
         """Start playback if it is not running, and wait until it runs.
 
         It waits while libvlc is still opening the film, not a fixed few
@@ -603,13 +1072,23 @@ class EmbeddedPlayer(_ClosedLoop):
         6 s limit failed that sync, and the film then started anyway, from
         0:00 and out of sync. A film that will not play ends the wait at
         once. waiting() is called once the wait passes SLOW_START, so the
-        caller can say what it is waiting for.
+        caller can say what it is waiting for. A film paused or moved since
+        `epoch` was read is left so.
         """
         if not self.has_media:
             raise VLCError("No video file loaded.")
         if not self.mp.is_playing():
+            if epoch is not None and epoch != self.epoch():
+                return
             self._clk.reset()
-            self._restartable()
+            self._restartable()         # (may wait for the window: not under the lock)
+        with self._rate_lock:           # a pause changes the epoch under it, then pauses
+            if epoch is not None and epoch != self.epoch():
+                return
+            # Sent to a film that plays, too. For about 3 ms after a pause
+            # libvlc goes on saying that it plays: a sync made then left the
+            # film paused, or waited out its 60 s. Commands are carried out
+            # in order, and a play() that is not needed does nothing.
             if self.mp.play() == -1:
                 raise VLCError("VLC could not start playing the film - is it "
                                "still where it was? Open it again to check.")
@@ -617,6 +1096,8 @@ class EmbeddedPlayer(_ClosedLoop):
         told = moved = False
         while True:
             if self.mp.is_playing() and self.mp.get_time() >= 0:
+                return
+            if epoch is not None and epoch != self.epoch():
                 return
             waited = time.perf_counter() - began
             if vlc is not None:
@@ -640,6 +1121,9 @@ class EmbeddedPlayer(_ClosedLoop):
                 elif state == vlc.State.Stopped and moved:
                     raise VLCError("Playback was stopped before the film "
                                    "started.")
+                if state == vlc.State.Paused and waited > 1.0:
+                    raise VLCError("The film was paused before it could be "
+                                   "lined up. Sync again to play it.")
             if waiting is not None and not told and waited >= SLOW_START:
                 told = True
                 waiting()
@@ -659,13 +1143,16 @@ class EmbeddedPlayer(_ClosedLoop):
                                                        vlc.State.Error):
             self.mp.stop()
 
-    def sync_seek(self, match_t, t0_perf, offset, waiting=None):
+    def sync_seek(self, match_t, t0_perf, offset, waiting=None, epoch=None):
         """Line playback up with a stream moment captured at t0_perf: the
         film belongs at match_t + offset then, and 1x from there. However
         long playback took to start, the line is drawn from t0_perf, so a
-        slow start costs no accuracy."""
-        self.ensure_playing(waiting=waiting)
-        self.goto(match_t + offset, t0_perf)
+        slow start costs no accuracy. False, with nothing done, if `epoch`
+        was given and is no longer epoch()."""
+        if epoch is not None and epoch != self.epoch():
+            return False
+        self.ensure_playing(waiting=waiting, epoch=epoch)
+        return self.goto(match_t + offset, t0_perf, epoch=epoch)
 
     def pause_at(self, seconds, waiting=None):
         """Paused at `seconds`, whatever the film was doing: how a viewer
@@ -709,27 +1196,6 @@ class EmbeddedPlayer(_ClosedLoop):
             muted = self._muted if self._muted is not None else before == 1
             self.mp.audio_set_mute(muted)
 
-    def nudge(self, delta):
-        """Shift playback by `delta` seconds. Playing: the closed loop's
-        trim or seek, as before. Paused: an exact seek from where the last
-        paused step put it. The loop's seek adds the learned stall guess
-        (0.1 s, learned up to 2 s), which suits a playing film and not a
-        paused one: a one-frame step back landed 0.06 s *ahead*, and the
-        offset no longer said where the picture was."""
-        if self.mp.is_playing():
-            return super().nudge(delta)
-        base = self._paused_at
-        if base is None:
-            base = self.time()
-        if base is None:
-            return                      # never started: nothing to step
-        target = max(0.0, base + delta)
-        # seek() cancels the loop, which clears _paused_at, so it is set
-        # after: quick presses step on from here, not from a get_time()
-        # that has not caught up with the last one
-        self.seek(target)
-        self._paused_at = target
-
     def toggle_pause(self):
         if not self.has_media:
             return
@@ -752,25 +1218,31 @@ class EmbeddedPlayer(_ClosedLoop):
             self.mp.set_pause(1)
 
     def seek(self, seconds):
-        self._cancel()
         ms = max(0, int(round(seconds * 1000)))
-        self._clk.reset(ignore=ms / 1000.0)
-        self.mp.set_time(ms)
+        with self._rate_lock:           # nothing of a goto's can land after it
+            self._cancel()
+            self._clk.reset(ignore=ms / 1000.0)
+            self.mp.set_time(ms)
 
     def time(self):
-        if self.mp.is_playing() and self._clk.count():
-            return self._clk.position()
+        if self.mp.is_playing():
+            here = self._here(time.perf_counter(), need=1)
+            if here is not None:
+                return here
         t = self.mp.get_time()
         return None if t is None or t < 0 else t / 1000.0
 
     def clock(self):
         """(position, perf_counter when it was true) while playing and
         measurable, else None - a position is only useful for timing if
-        it is dated, and only trustworthy once the clock has settled."""
-        if not self.mp.is_playing() or self._clk.count() < 2 or self._trimming:
-            return None
-        now = time.perf_counter()
-        return self._clk.position(now), now
+        it is dated, and only trustworthy once the clock has settled.
+
+        Through a trim it is the reckoned position (_here), up to 0.055 s
+        from the picture, and on its way to the line: whoever judges the film
+        by it asks settling() too, as None no longer says that. It was None
+        from a resume to the end of its trim, 1.4 s in the middle case; now
+        only until playback is measured, 0.6 s."""
+        return self._reading()
 
     def clock_state(self):
         """(position, playing, perf_counter) for a watch-party host.
@@ -781,7 +1253,7 @@ class EmbeddedPlayer(_ClosedLoop):
         Play. Anything else libvlc cannot place stays None."""
         now = time.perf_counter()
         playing = self.is_playing()
-        pos = self._clk.position(now) if playing and self._clk.count() else None
+        pos = self._here(now, need=1) if playing else None
         if pos is None:
             pos = self.time()
         if pos is None and self._at_start():
@@ -895,6 +1367,18 @@ class ExternalPlayer(_ClosedLoop):
 
     POLL = 0.05
     _async_seek = True
+    # What is polled is seen up to POLL and an answer (22 ms) after it
+    # changed: single readings spread -61 to +37 ms about their middle, the
+    # best of 4 still 37 ms from run to run, of 8 23, of 16 12. Judged by 4
+    # and held to the embedded player's tolerance, the loop trimmed its own
+    # noise: all four passes in 7 syncs of 20, 11.6 s in the middle case.
+    _keep_events = 16
+    _looks, _land_looks = 8, 4  # 4 are enough to start a trim by
+    _tol = 0.025
+    _hold_tol, _hold_far = 0.05, 2.5
+    # each step is a request: fewer, larger ones
+    _step, _tick = 0.01, 0.1
+    _seek_again = TRIM_MAX      # another seek waits for a whole second first
 
     def __init__(self, exe=None, port=None, password=None):
         self.exe = exe or self._find_vlc()
@@ -905,6 +1389,8 @@ class ExternalPlayer(_ClosedLoop):
         self.duration = None
         self._playing = False
         self._heard = (None, float("-inf"))   # (status, when) the poller got
+        self._went_back = float("-inf")       # when it last heard a position go back
+        self._rates, self._rate_at = [], 0.0  # trims' rates sent; when the last one was
         self._auth = "Basic " + base64.b64encode(
             (":" + self.password).encode()).decode()
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -1097,9 +1583,17 @@ class ExternalPlayer(_ClosedLoop):
                     self._playing = st.get("state") == "playing"
                     if self._playing:
                         self._paused_at = None
+                    self._rate_kept(st.get("rate"), before)
                     pos = self._position(st)
+                    if None not in (pos, last) and pos < last - EXT_BACK:
+                        self._went_back = after
                     if self._playing and pos is not None and pos != last:
-                        self._clk.observe(pos, (before + after) / 2)
+                        # read some time while it was asked for: the middle,
+                        # but an answer that took long was not read long ago:
+                        # dated so, one of 150 ms would put the clock 65 ms
+                        # ahead for as long as it is remembered
+                        self._clk.observe(pos, max((before + after) / 2,
+                                                   after - EXT_ANSWER))
                     last = pos
                 elif after - self._heard[1] > EXT_STATUS_STALE:
                     # not known to be playing any more, so its clock is not
@@ -1129,7 +1623,7 @@ class ExternalPlayer(_ClosedLoop):
             return None
         return st
 
-    def ensure_playing(self, timeout=8.0, waiting=None):
+    def ensure_playing(self, timeout=8.0, waiting=None, epoch=None):
         if not self.has_media:
             raise VLCError("No video file loaded in external VLC.")
         deadline = time.perf_counter() + timeout
@@ -1142,19 +1636,24 @@ class ExternalPlayer(_ClosedLoop):
             if st and st.get("state") == "playing":
                 return
             if st and st.get("state") in ("paused", "stopped"):
-                try:
-                    self._clk.reset()
-                    self._cmd("pl_forceresume")
-                    if st.get("state") == "stopped":
-                        self._cmd("pl_play")
-                except Exception:
-                    pass
+                with self._rate_lock:   # as EmbeddedPlayer's: one paused since stays so
+                    if epoch is not None and epoch != self.epoch():
+                        return
+                    try:
+                        self._clk.reset()
+                        self._cmd("pl_forceresume")
+                        if st.get("state") == "stopped":
+                            self._cmd("pl_play")
+                    except Exception:
+                        pass
             time.sleep(0.2)
         raise VLCError("External VLC did not start playing in time.")
 
-    def sync_seek(self, match_t, t0_perf, offset, waiting=None):
-        self.ensure_playing(waiting=waiting)
-        self.goto(match_t + offset, t0_perf)
+    def sync_seek(self, match_t, t0_perf, offset, waiting=None, epoch=None):
+        if epoch is not None and epoch != self.epoch():
+            return False
+        self.ensure_playing(waiting=waiting, epoch=epoch)
+        return self.goto(match_t + offset, t0_perf, epoch=epoch)
 
     def pause_at(self, seconds, waiting=None):
         """Paused at `seconds`. The VLC app plays a film as it opens it, so
@@ -1162,46 +1661,88 @@ class ExternalPlayer(_ClosedLoop):
         self.pause()
         self.seek(seconds)
 
-    def _seek_line(self, guess, line=None, gen=None):
-        """HTTP seeks are whole-second only: pick the next whole second the
-        line will reach and fire the seek at exactly that wall moment."""
-        if line is None:
-            with self._loop_lock:
-                line = self._line
-            if line is None:
-                return
+    def _plays(self):
+        return self._playing
 
+    def _users_own(self, since):
+        """VLC's own window has its own keys and a slider: a film paused or
+        moved back there, or run at another speed, is as the user wants it (a
+        pause of ours never leaves a line held). A skip on is let go of as
+        any film found ahead is."""
+        st = self._heard[0] or {}
+        rate = st.get("rate")
+        return (st.get("state") in ("paused", "stopped") or self._went_back > since
+                or (isinstance(rate, (int, float)) and abs(rate - 1.0) > 0.0005
+                    and not self._trims_own(rate)))
+
+    def _trims_own(self, rate):
+        return any(abs(rate - r) < 0.0005 for r in self._rates)
+
+    def _rate_kept(self, rate, asked):
+        """VLC says that it runs at `rate`, asked at `asked`. A trim ends on
+        one request for 1x. VLC was busy and it timed out: the film ran on at
+        0.996x, 14 s an hour, and that was taken for the user's own speed. So
+        it is sent again for as long as VLC is at one of the trim's rates."""
+        if not self._rates or not isinstance(rate, (int, float)):
+            return
+        if self._trimming or asked < self._rate_at:
+            return
+        with self._rate_lock:
+            if self._trimming or asked < self._rate_at:
+                return
+            if self._trims_own(rate):
+                self._set_rate(1.0)
+            else:
+                self._rates.clear()     # 1x, or a speed the user chose
+
+    def _seek_line(self, guess, job):
+        """HTTP seeks are whole-second only: pick the next whole second the
+        line will reach and fire the seek at exactly that wall moment. The
+        line it was fired for, or None if `job` ended first."""
         def target():
-            return self._desired(time.perf_counter(), line) + guess
+            with self._loop_lock:
+                if not self._current(job):
+                    return None
+                return self._desired(time.perf_counter()) + guess
 
         t0 = target()
-        if t0 <= 0.0:
-            n = 0
-        else:
+        if t0 is None:
+            return None
+        n = 0
+        if t0 > 0.0:
             n = math.floor(t0) + 1
             if n - t0 < 0.35:  # too tight to schedule reliably
                 n += 1
             while True:
-                if gen is not None and not self._current(gen):
-                    return
-                d = (n - EXT_CMD_LEAD) - target()
+                t = target()             # the line may move while this waits
+                if t is None:
+                    return None
+                d = (n - EXT_CMD_LEAD) - t
                 if d <= 0:
                     break
                 time.sleep(min(d, 0.05))
-        if gen is not None and not self._current(gen):
-            return
-        self._clk.reset(skip=1)          # the status echoes the target first
-        try:
-            self._cmd("seek", str(int(max(0, n))))
-        except Exception:
-            pass
+        with self._rate_lock:
+            with self._loop_lock:
+                if not self._current(job):
+                    return None
+                line, self._run, self._seek_due = self._line, None, False
+            self._clk.reset(skip=1)      # the status echoes the target first
+            try:
+                self._cmd("seek", str(int(max(0, n))))
+            except Exception:
+                pass
+        return line
 
     def _set_rate(self, rate):
         self._clk.reset(rate=rate)
+        self._rate_at = float("inf")    # nothing heard meanwhile says it was lost
+        if rate != 1.0 and rate not in self._rates:
+            self._rates.append(rate)
         try:
-            self._cmd("rate", f"{rate:.3f}")
+            self._cmd("rate", f"{_ask_rate(rate):.6f}")
         except Exception:
-            pass
+            pass                        # (_rate_kept sees to the last one)
+        self._rate_at = time.perf_counter()
 
     def toggle_pause(self):
         self._cancel()
@@ -1219,32 +1760,20 @@ class ExternalPlayer(_ClosedLoop):
         except Exception:
             pass
 
-    def nudge(self, delta):
-        """Shift playback by `delta` seconds. Playing: closed-loop trim or
-        seek; paused: direct non-loop seek so paused nudges never wait on a
-        whole-second tick or leave settling() stuck."""
-        if self.is_playing():
-            return super().nudge(delta)
-        base = self._paused_at
-        if base is None:
-            base = self.time()
-        if base is None:
-            return
-        target = max(0.0, base + delta)
-        self.seek(target)
-        self._paused_at = target
-
     def seek(self, seconds):
-        self._cancel()
-        self._clk.reset(skip=1)
-        try:
-            self._cmd("seek", str(max(0, int(round(seconds)))))
-        except Exception:
-            pass
+        with self._rate_lock:           # nothing of a goto's can land after it
+            self._cancel()
+            self._clk.reset(skip=1)
+            try:
+                self._cmd("seek", str(max(0, int(round(seconds)))))
+            except Exception:
+                pass
 
     def time(self):
-        if self._playing and self._clk.count():
-            return self._clk.position()
+        if self._playing:
+            here = self._here(time.perf_counter(), need=1)
+            if here is not None:
+                return here
         return self._position(self._latest())
 
     def _position(self, st):
@@ -1261,15 +1790,13 @@ class ExternalPlayer(_ClosedLoop):
 
     def clock(self):
         """(position, perf_counter when it was true) while playing."""
-        if not self._playing or self._clk.count() < 2 or self._trimming:
-            return None
-        now = time.perf_counter()
-        return self._clk.position(now), now
+        return self._reading()
 
     def clock_state(self):
         now = time.perf_counter()
-        if self._playing and self._clk.count():
-            return self._clk.position(now), True, now
+        here = self._here(now, need=1) if self._playing else None
+        if here is not None:
+            return here, True, now
         st = self._latest()
         return self._position(st), bool(st and st.get("state") == "playing"), now
 
@@ -1286,6 +1813,12 @@ class ExternalPlayer(_ClosedLoop):
             self._cmd("volume", "0" if mute else "256")
         except Exception:
             pass
+
+    def sounding(self):
+        """Whether VLC's volume is up, whoever set it there - its own window
+        has a mute button too - as last polled; None when not known."""
+        volume = (self._latest() or {}).get("volume")
+        return volume > 0 if isinstance(volume, (int, float)) else None
 
     def is_playing(self):
         st = self._latest()

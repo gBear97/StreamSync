@@ -47,10 +47,15 @@ to leave playback alone:
 - a film the built-in player could not load is not named as loaded.
 """
 
+import collections
+import json
 import queue
+import shutil
+import tempfile
 import threading
 import time
 import types
+from pathlib import Path
 
 import numpy as np
 
@@ -59,6 +64,8 @@ import session
 
 REAL_TAIL_SILENT = controller._tail_silent   # the fake matcher replaces these
 REAL_ANY_SILENT = controller._any_silent
+REAL_SILENCES = controller._silences
+REAL_LONGEST_GAP = controller._longest_gap
 
 
 class Clock:
@@ -109,13 +116,27 @@ class Stream:
         # and music the stream's copy has at another moment)
         self.sound_lag = 0.0
         self.looks = 0
+        # the waveform's word on each look (Presence.wave), None: a matcher
+        # that gives none. How high it stands where the stream carries the
+        # film, and the next best place; heard False: another copy, whose
+        # spectra are the film's and whose waveform is not
+        self.wave = None
+        self.wave_next = 5.0
+        self.wave_heard = True
+        self.own_wave = (90.0, 0.0, 5.0)    # the film's own waveform against itself here
         self.echo = False         # a recording that began before a pause hears the film in it
         self.silent = False       # paused, the stream is digitally silent (a recording ends so)
+        self.film_silent = False  # the film's own track is silent where the stream was
+        self.before = None        # (when, anchor): where it was until it last jumped
+        self.silences = []        # when each of its silences ended (_silences)
+        self.slip = lambda t: 0.0    # how far off its line the tracker finds its sound at t
         self.paused_since = None
 
     def pos(self, at=None):
         at = self.clock() if at is None else at
         p, t = self.anchor
+        if self.before is not None and at < self.before[0]:
+            p, t = self.before[1]
         return p + (at - t if self.playing else 0.0)
 
     def pause(self):
@@ -138,6 +159,8 @@ class Player:
         self.slow_start = False      # sync_seek reports a slow start
         self.settle = 0.0            # how long a sync_seek's corrections run
         self.settle_until = -1.0
+        self.moves = 0               # epoch()
+        self.eased = []              # the errors ease() put right
 
     def pos(self):
         if self.anchor is None:
@@ -156,16 +179,24 @@ class Player:
     def is_playing(self):
         return self.playing
 
+    def epoch(self):
+        return self.moves
+
     def pause(self):
+        self.moves += 1
         if self.playing:
             self.anchor = (self.pos(), self.now())
             self.playing = False
 
     def load(self, path):
+        self.moves += 1
         self.path = path          # another film: stopped, nowhere yet
         self.anchor, self.playing = None, False
 
-    def sync_seek(self, match_t, t0, offset, waiting=None):
+    def sync_seek(self, match_t, t0, offset, waiting=None, epoch=None):
+        if epoch is not None and epoch != self.moves:
+            return False
+        self.moves += 1
         if waiting is not None and self.slow_start:
             waiting()
         target = match_t + (self.now() - t0) + offset
@@ -173,8 +204,19 @@ class Player:
         self.anchor = (target, self.now())
         self.playing = True
         self.settle_until = self.now() + self.settle
+        return True
+
+    def ease(self, target, at, epoch):
+        if epoch != self.moves or not self.playing or self.settling():
+            return False
+        want = target + (self.now() - at)
+        self.eased.append(want - self.pos())
+        self.moves += 1
+        self.anchor = (want, self.now())
+        return True
 
     def nudge(self, delta):
+        self.moves += 1
         self.nudges.append(delta)
         if self.anchor is not None:
             self.anchor = (self.pos() + delta, self.now())
@@ -196,8 +238,26 @@ class Player:
         return p + (at - t)
 
 
+class Rec:
+    """A 'recording': just (start time, length in seconds), cut as samples
+    are."""
+    def __init__(self, t0, seconds, sr=48000):
+        self.t0, self.seconds, self.sr = t0, seconds, sr
+
+    def __iter__(self):
+        return iter((self.t0, self.seconds))
+
+    def __len__(self):
+        return int(round(self.seconds * self.sr))
+
+    def __getitem__(self, part):
+        i, j, _ = part.indices(len(self))
+        return Rec(self.t0 + i / self.sr, (j - i) / self.sr, self.sr)
+
+
 class Monitor:
-    """Hands out 'recordings' that are just (start time, length)."""
+    """Hands out 'recordings' that are just (start time, length); a frame is
+    the time it was heard."""
     def __init__(self, clock):
         self.clock = clock
         self.frame = 0
@@ -209,19 +269,25 @@ class Monitor:
     def mark(self):
         return self.clock()
 
+    def frame_at(self, perf):
+        return perf
+
     def capture_span(self, seconds, start=None, **_kw):
         if self.on_capture:
             self.on_capture()
         t0 = self.clock() - seconds if start is None else start
         # recording takes real (simulated) time when it must wait
         self.clock.now = max(self.clock.now, t0 + seconds)
-        return (t0, seconds), 48000, t0, t0
+        return Rec(t0, seconds), 48000, t0, t0
 
     def capture(self, seconds, start=None):
         return self.capture_span(seconds, start)[:3]
 
     def stop(self):
         pass
+
+
+MISSED_AT = 0.3     # a look that misses the film correlates best somewhere, just not at its place
 
 
 def install_fakes(stream):
@@ -291,7 +357,7 @@ def install_fakes(stream):
         if path != stream.film or not stream.playing:
             return P("missing", None, 0.05, 0.0, 1.0, 0.0)
         if not stream.audible:
-            return scored(stream.talk_ncc, 0.0, 0.1)
+            return scored(stream.talk_ncc, MISSED_AT, 0.1)
         shift = stream.pos(t0) + stream.sound_lag - at
         peaks = [(0.8, shift)]
         if stream.repeat is not None:
@@ -299,30 +365,68 @@ def install_fakes(stream):
             peaks.append((ncc, shift + lag))
         seen = [pk for pk in peaks if lo <= pk[1] <= hi]
         if not seen:
-            return P("missing", 0.0, 0.05, 0.0, 1.0, 0.0)
+            return P("missing", MISSED_AT, 0.05, 0.0, 1.0, 0.0)
         # the best peak in the look, standing clear of the other if that
         # is in the look too
         ncc, best = max(seen)
         rest = [n for n, s in seen if abs(s - best) > 0.1]
         clear = min(stream.film_clear, ncc - max(rest)) if rest else stream.film_clear
+        best_mix = best + stream.mix_lag
         stream.plays += 1
         if stream.mix_misses and stream.plays % stream.mix_misses == 0:
-            ncc = 0.2                 # the mix misses the film here: its music elsewhere
+            # the mix misses the film here: its music elsewhere
+            ncc, best_mix, clear = 0.2, MISSED_AT, 0.1
         Look = controller.audio_matcher.Look
-        mix = Look(ncc, best + stream.mix_lag, clear)
+        mix = Look(ncc, best_mix, clear)
         if stream.centre is None or not centre:
             return scored(mix.ncc, mix.shift, mix.clear)._replace(by="mix", mix=mix)
         cen = Look(stream.centre[0], shift, stream.centre[1])
         win = cen if cen.ncc > mix.ncc else mix
         return P(controller.audio_matcher._presence_state(mix, cen, heard, missing), win.shift,
                  win.ncc, 0.0, 1.0, win.clear, "centre" if win is cen else "mix", cen, mix)
+
+    def measure(path, samples, sr, at, reach=0.25):
+        t0, seconds = samples
+        shift = stream.pos(t0) + stream.slip(t0) - at
+        if (path != stream.film or not stream.audible or not stream.playing
+                or stream.quiet or abs(shift) > reach):
+            return None
+        if stream.unclear and reach > 0.25:         # (_past_a_jump's looks are clear)
+            stream.unclear -= 1
+            return None
+        return controller.audio_matcher.Offset(shift, 50.0)
+
+    controller.audio_matcher.measure_offset = measure
+
+    def waved(path, samples, sr, at, lo=-controller.audio_matcher.PRESENCE_SEARCH,
+              hi=controller.audio_matcher.PRESENCE_SEARCH, **kw):
+        p = presence(path, samples, sr, at, lo, hi, **kw)
+        if stream.wave is None or p.shift is None:
+            return p
+        Wave = controller.audio_matcher.Wave
+        w = Wave(5.0, MISSED_AT, 4.9)            # what chance gives
+        if path == stream.film and stream.playing and stream.wave_heard:
+            shift = stream.pos(samples.t0) - at
+            if lo <= shift <= hi:
+                w = Wave(stream.wave, shift, stream.wave_next)
+        return p._replace(wave=w)
+
     controller.audio_matcher.prep_capture = prep
     controller.audio_matcher.find_match_audio = find
+    controller.audio_matcher.soundtracks = lambda path: 1
     controller.audio_matcher.refine_match = refine
-    controller.audio_matcher.film_presence = presence
+    controller.audio_matcher.film_presence = waved
     controller.audio_matcher.presence_cached = lambda path, start: True
+    controller.audio_matcher.own_wave = lambda path, at, seconds: controller.audio_matcher.Wave(
+        *stream.own_wave)
     controller._tail_silent = lambda samples, sr: stream.silent and not stream.playing
     controller._any_silent = lambda samples, sr: stream.silent and not stream.playing
+    # (0.3 s of silence before each of stream.silences; the film has sound there)
+    controller._silences = lambda samples, sr: [
+        (b - 0.3 - samples.t0, b - samples.t0) for b in stream.silences
+        if samples.t0 < b <= samples.t0 + samples.seconds]
+    controller.audio_matcher.film_silent = lambda path, t0, t1: stream.film_silent
+    controller._longest_gap = lambda samples, sr: 0.0
 
 
 def test_wide_search_wants_unbroken_sound_at_the_end():
@@ -355,6 +459,22 @@ def test_wide_search_wants_unbroken_sound_at_the_end():
     any_silent = REAL_ANY_SILENT
     assert not any_silent(rec(), sr) and any_silent(rec((1.0, 1.1)), sr) \
         and any_silent(rec((0.0, 3.4)), sr) and not tail_silent(rec((1.0, 1.1)), sr)
+    # sound the PC was too busy to fetch leaves a hole, which AudioMonitor
+    # fills: not a stream that stopped, however long. A stop still is one
+    def recorded(lost, stopped=False):
+        mon = controller.audio_capture.AudioMonitor(sr=sr, log=lambda m: None)
+        t = 0.0
+        for k in range(0, 2 * sr, sr // 100):
+            gone = lost if k == int(1.8 * sr) else 0.0
+            t += gone + 0.01
+            block = sound[k:k + sr // 100]
+            mon._take(0 * block if stopped and k >= 1.8 * sr else block, t,
+                      int(round(gone * sr)))
+        return mon._slice(0, mon._total)
+    x = recorded(0.2)
+    assert len(x) == int(2.2 * sr) and not any_silent(x, sr) and not tail_silent(x, sr)
+    x = recorded(0.2, stopped=True)
+    assert len(x) == int(2.2 * sr) and any_silent(x, sr) and tail_silent(x, sr)
     print("watcher: a wide search wants its recording to end in half a second of unbroken "
           "sound - not silence, and not a blip after it")
 
@@ -1277,86 +1397,71 @@ def test_film_window_timed_after_sync():
 
 def test_inexact_sync_made_exact_later():
     # the matcher works in 16 ms steps: a sync its own recording could not
-    # refine (a quiet scene) once left the film 21 ms off the stream
+    # refine (a quiet scene) once left the film 21 ms off the stream. The
+    # tracker makes it exact, whether or not anything else asks for it
     lines = lambda: controller.diagnostics.lines
-    ctl, stream, player, clock, q = make()
+
+    def inexact(by, unclear):
+        ctl, stream, player, clock, q = make()
+        ctl.watch_enabled = ctl.auto_enabled = False
+        stream.coarse, stream.unclear = by, unclear
+        return ctl, stream, player, clock, q
+    ctl, stream, player, clock, q = inexact(0.0, 0)
     looks = []
     ctl._loopback().on_capture = lambda: looks.append(1)
     run_sync(ctl, ctl.sync, "")
-    assert len(looks) == 1 and not player.nudges and \
-        any("refined to" in line for line in lines()), (looks, player.nudges, lines())
-    # unclear for the sync and the look after: the second look makes it exact
-    ctl, stream, player, clock, q = make()
-    stream.coarse, stream.unclear = 0.021, 2
+    track(ctl, clock, 10.0)
+    n = len(looks)                    # (made sure of, though nothing else asks for looks)
+    track(ctl, clock, 60.0)
+    assert 1 < len(looks) == n and not player.eased and \
+        any("refined to" in line for line in lines()), (looks, player.eased, lines())
+    # unclear for the sync and the look after: the looks after that make it exact
+    ctl, stream, player, clock, q = inexact(0.021, 2)
     run_sync(ctl, ctl.sync, "")
-    err = (player.pos() - stream.pos()) * 1000
-    assert abs(err) < 1e-3, f"the film was left {err:+.1f} ms off the stream"
-    assert len(player.nudges) == 1 and abs(player.nudges[0] + 0.021) < 1e-9, player.nudges
+    assert abs(off(player, stream) - 21) < 1e-3
+    track(ctl, clock, 10.0)
+    assert abs(off(player, stream)) < 1e-3, f"left {off(player, stream):+.1f} ms off the stream"
+    assert len(player.eased) == 1 and abs(player.eased[0] + 0.021) < 1e-9, player.eased
     assert any("made exact" in line and "-21.0 ms" in line for line in lines()), lines()
     # lined up with the stream's picture, it goes where that puts it
-    ctl, stream, player, clock, q = make()
+    ctl, stream, player, clock, q = inexact(-0.015, 1)
     ctl.film_lead, ctl.stream_key, ctl.line_up = 0.012, "s", "picture"
     ctl.picture_lags = {"s": {"lag": 0.142, "when": "x", "cuts": 9}}
-    stream.coarse, stream.unclear = -0.015, 1
     run_sync(ctl, ctl.sync, "")
-    err = (player.pos() - (stream.pos() + 0.012 - 0.142)) * 1000
+    track(ctl, clock, 10.0)
+    err = off(player, stream, 0.012 - 0.142)
     assert abs(err) < 1e-3, f"lined up with the picture, the film is {err:+.1f} ms off"
-    # never clear: three more looks, a line saying so, the film left as matched
-    ctl, stream, player, clock, q = make()
-    stream.coarse, stream.unclear = 0.021, 99
-    looks = []
-    ctl._loopback().on_capture = lambda: looks.append(1)
+    # never clear: it listens for a while, says so, and the film stays as matched
+    ctl, stream, player, clock, q = inexact(0.021, 9999)
     run_sync(ctl, ctl.sync, "")
-    assert len(looks) == 1 + controller.REFINE_TRIES and not player.nudges, \
-        (looks, player.nudges)
-    assert abs(player.pos() - stream.pos() - 0.021) < 1e-9
-    assert any("not made exact" in line for line in lines()), lines()
+    track(ctl, clock, controller.TRACK_EXACT_FOR + 60)
+    assert not player.eased and abs(off(player, stream) - 21) < 1e-3, player.eased
+    assert sum("not made exact" in line for line in lines()) == 1, lines()
     # the stream itself moved 68 ms after the match (a stand-in VLC settling
-    # after a seek): followed once a second look agrees
-    ctl, stream, player, clock, q = make()
-    stream.unclear = 1
-    looks = []
-
-    def moved():
-        looks.append(1)
-        if len(looks) == 2:
-            stream.anchor = (stream.anchor[0] + 0.068, stream.anchor[1])
-    ctl._loopback().on_capture = moved
+    # after a seek): followed once the looks after it agree
+    ctl, stream, player, clock, q = inexact(0.0, 1)
     run_sync(ctl, ctl.sync, "")
-    assert len(looks) == 3 and len(player.nudges) == 1 and \
-        abs(player.nudges[0] - 0.068) < 1e-9, (looks, player.nudges)
-    assert abs(player.pos() - stream.pos()) < 1e-9
-    assert any("seen twice" in line for line in lines()), lines()
+    track(ctl, clock, 10.0, [(0.4, lambda: slipped(stream, -0.068))])
+    assert len(player.eased) == 1 and abs(player.eased[0] - 0.068) < 1e-9, player.eased
+    assert abs(off(player, stream)) < 1e-3
     # ...but not chased while it keeps moving
-    ctl, stream, player, clock, q = make()
-    stream.unclear = 1
-    looks = []
-
-    def moving():
-        looks.append(1)
-        if len(looks) >= 2:
-            stream.anchor = (stream.anchor[0] + 0.1, stream.anchor[1])
-    ctl._loopback().on_capture = moving
+    ctl, stream, player, clock, q = inexact(0.0, 1)
     run_sync(ctl, ctl.sync, "")
-    assert not player.nudges and any("no second look agreed" in line for line in lines()), \
-        (player.nudges, lines())
-    # a new sync while it listened: the old look moves nothing
-    ctl, stream, player, clock, q = make()
-    stream.coarse, stream.unclear = 0.021, 1
-    looks = []
-
-    def resynced():
-        looks.append(1)
-        if len(looks) == 2:
-            ctl._gen += 1
-    ctl._loopback().on_capture = resynced
+    began = clock.now
+    stream.slip = lambda t: 0.1 * (t - began)
+    track(ctl, clock, 3.0)
+    assert not player.eased, player.eased
+    # a new sync while it listened: what it heard before moves nothing
+    ctl, stream, player, clock, q = inexact(0.021, 1)
     run_sync(ctl, ctl.sync, "")
-    assert not player.nudges and not any("made exact" in line for line in lines()), \
-        (player.nudges, lines())
+    state = track(ctl, clock, 1.0)
+    press(ctl, ctl.resync, "")
+    track(ctl, clock, 10.0, state=state)
+    assert not player.eased and not any("made exact" in line for line in lines()), \
+        (player.eased, lines())
     print("inexact sync: made exact on more of the stream (21 ms put right, on the sound "
-          "or the picture; a stream that moved 68 ms since, once seen twice); left alone "
-          "when never clear, while the stream keeps moving, or after a new sync")
-
+          "or the picture; a stream that moved 68 ms since, once the looks agree); left "
+          "alone when never clear, while the stream keeps moving, or while a new sync runs")
 
 
 # ------------------------------------------------- pause with the stream
@@ -1728,26 +1833,246 @@ def test_watch_leaves_a_quiet_film_alone():
 
 
 def test_watch_rules_under_talk_over():
-    # talk-over hides the film from every look while the stream plays on:
-    # each rule pauses as it says, and the false pause recovers onto the
-    # stream - which played on meanwhile - once the film is heard again
-    want = {"instant": 2, "fast": 7, "balanced": 9, "steady": None}
-    for rule, looks in want.items():
+    # talk-over hides the film from every look while the stream plays on,
+    # and nothing else tells a stop from it: each rule pauses once "gone" is
+    # as likely as it asks. The false pause recovers onto the stream - which
+    # played on meanwhile - once the film is heard again
+    want = {"instant": (0.3, 0.6), "fast": (0.6, 1.0), "balanced": (1.2, 2.0), "steady": (2.0, 3.0)}
+    took = {}
+    for rule, (least, most) in want.items():
         ctl, stream, player, clock, q, state = watching(rule)
         stream.audible, stream.talk_ncc = False, 0.2
         start = clock.now
-        watch(ctl, clock, 3.0, state=state)
-        if looks is None:
-            assert player.playing, f"{rule} paused on looks it was only unsure of"
-            continue
+        watch(ctl, clock, 4.0, state=state)
         assert not player.playing, f"{rule} never paused"
-        took = round((player.anchor[1] - start) / controller.WATCH_TICK) + 1   # the first at 0
-        assert took == looks, f"{rule} paused after {took} looks, not {looks}"
+        took[rule] = player.anchor[1] - start
+        assert least <= took[rule] <= most, f"{rule} paused after {took[rule]:.1f} s"
         stream.audible = True
-        watch(ctl, clock, 0.5, state=state)
+        watch(ctl, clock, 1.0, state=state)
         assert in_sync(player, stream), f"{rule}: the false pause did not catch up"
-    print("watcher rules: instant pauses after 2 looks, fast 7, balanced 9, steady "
-          "never on unsure ones; a false pause catches up with the stream")
+    # looks half as often: the same evidence in the same time
+    ctl, stream, player, clock, q, state = watching()
+    tick, controller.WATCH_TICK = controller.WATCH_TICK, 0.2
+    try:
+        stream.audible, stream.talk_ncc = False, 0.2
+        start = clock.now
+        watch(ctl, clock, 4.0, state=state)
+        slow = player.anchor[1] - start
+    finally:
+        controller.WATCH_TICK = tick
+    assert abs(slow - took["balanced"]) <= 0.4, (slow, took)
+    print("watcher rules: with the film hidden from every look, "
+          + ", ".join(f"{r} pauses after {t:.1f} s" for r, t in took.items())
+          + f" ({slow:.1f} s at five looks a second); a false pause catches up with the stream")
+
+
+def test_watch_weighs_evidence():
+    """watch_weigh: odds add up over looks, are held within bounds, and a
+    minute of film heard is no more to undo than ten seconds of it."""
+    weigh, odds = controller.watch_weigh, controller.WATCH_THERE
+    for _ in range(600):
+        odds = weigh(odds, 0.1, plain=1.3, gone=-0.2)
+    assert odds[0] == controller.WATCH_ODDS_LEAST and odds[1] < 0.02, odds
+    shut = [odds]
+    for _ in range(80):
+        shut.append(weigh(shut[-1], 0.1, plain=-1.0, gone=0.3))
+    rise = [b[0] - a[0] for a, b in zip(shut, shut[1:])]
+    assert all(r >= 0 for r in rise) and shut[-1][0] == controller.WATCH_ODDS_MOST, shut[-1]
+    assert shut[10][1] > 0.9, "looks that miss the film did not make it hidden"
+    # what the best correlation tells: at the film's place it speaks for the
+    # film, elsewhere against it, and more so the higher it stands
+    ev = controller.watch_evidence
+    assert ev(0.5, True)[1] < ev(0.3, True)[1] < 0 < ev(0.3, False)[1] < ev(0.1, False)[1]
+    print("watcher: evidence adds up look by look, bounded both ways")
+
+
+def heard_by_wave(rule="balanced"):
+    """watching(), on a stream whose waveform the film's looks hear."""
+    ctl, stream, player, clock, q, state = watching(rule)
+    stream.wave = 40.0
+    watch(ctl, clock, 3.0, state=state)
+    assert ctl._wave_known(state) and player.playing
+    return ctl, stream, player, clock, q, state
+
+
+def test_watch_goes_by_the_waveform():
+    """Where the waveform hears the film in this stream, talk that hides the
+    film from its spectrum decides nothing, a stop the streamer talks through
+    is noticed in a few looks, and a return is placed by two looks of it,
+    WATCH_WAVE_GAP apart - at one clear place, not at a loop's many."""
+    ctl, stream, player, clock, q, state = heard_by_wave()
+    stream.audible, stream.talk_ncc = False, 0.05
+    watch(ctl, clock, 20.0, state=state)
+    assert player.playing, "paused under talk the waveform heard the film through"
+    took = {}
+    for rule in ("instant", "fast", "balanced", "steady"):
+        ctl, stream, player, clock, q, state = heard_by_wave(rule)
+        stream.voice_ncc, stream.voice_clear = 0.2, 0.05        # talked through
+        stop = clock.now
+        watch(ctl, clock, 1.0, [(0.0, stream.pause)], state=state)
+        assert not player.playing, f"{rule} played on through a stop"
+        took[rule] = player.anchor[1] - stop
+    assert took["instant"] <= took["fast"] <= took["balanced"] <= took["steady"] <= 0.41, took
+    assert took["instant"] < took["steady"] and took["balanced"] >= 0.15, took
+    # a voice, however like the film it sounds: nothing to the waveform's looks
+    # beyond what the spectrum's own gates let by (test_watch_holds_against_a_voice)
+    stream.voice_ncc = 0.5
+    watch(ctl, clock, 10.0, state=state)
+    assert not player.playing, "a voice played the film"
+    stream.wave_next = 0.9 * stream.wave                        # back in a loop of music:
+    stream.film_clear, stream.weak_until = 0.1, 99.0            # as good in several places
+    watch(ctl, clock, 1.0, [(0.0, stream.play)], state=state)
+    assert not player.playing, "played from one of several places as good"
+    stream.wave_next, back = 5.0, clock.now
+    watch(ctl, clock, 0.6, state=state)
+    came = player.anchor[1] - back
+    assert in_sync(player, stream) and came <= 0.25, f"the return took {came:.2f} s"
+    assert ctl._wave_known(state), "a return the waveform heard cost it its word"
+    print(f"watcher, by the waveform: 20 s of talk over the film ignored; a stop talked through "
+          f"noticed in {took['balanced']:.1f} s, a return played in {came:.1f} s once it is "
+          f"clear where")
+
+
+def test_watch_follows_a_skip_by_the_waveform():
+    """A streamer who skips ten seconds: the film pauses, and plays from
+    there as soon as two looks of the waveform agree on it - not after the
+    four seconds a wide search listens for. On and back alike; not on a look
+    that stands no higher than a voice might."""
+    took = []
+    for skip in (10.0, -10.0, 25.0):
+        ctl, stream, player, clock, q, state = heard_by_wave()
+        stream.weak_until = 99.0                  # no wide search finds it
+        jumped = clock.now
+        stream.anchor = (stream.anchor[0] + skip, stream.anchor[1])
+        watch(ctl, clock, 3.0, state=state)
+        assert in_sync(player, stream), f"a skip of {skip:+.0f} s was not followed"
+        took.append(player.anchor[1] - jumped)
+        assert took[-1] <= 1.5, f"a skip of {skip:+.0f} s took {took[-1]:.1f} s"
+    ctl, stream, player, clock, q, state = heard_by_wave()
+    stream.weak_until, stream.wave, stream.film_clear = 99.0, controller.WATCH_SKIP_Z - 1.0, 0.1
+    stream.anchor = (stream.anchor[0] + 10.0, stream.anchor[1])
+    watch(ctl, clock, 3.0, state=state)
+    assert not player.playing, "a faint look 10 s off moved the film there"
+    # a held note, a bare loop: no waveform of its own to miss
+    for own in ((9.0, 0.0, 5.0), (40.0, 0.0, 38.0)):
+        ctl, stream, player, clock, q, state = heard_by_wave()
+        stream.wave_heard, stream.film_clear, stream.own_wave = False, 0.1, own
+        watch(ctl, clock, 20.0, state=state)
+        assert player.playing and ctl._wave_known(state), "a held note was taken for a stop"
+    # a stream that slips 45 ms under a voice: a low match there is the film's...
+    ctl, stream, player, clock, q, state = heard_by_wave()
+    stream.audible, stream.wave = False, 5.6
+    slipped(stream, 0.045)
+    watch(ctl, clock, 3.0, state=state)
+    assert player.playing, "a slip under a voice was taken for a stop"
+    # music made of samples repeats to the sample: a third of a second off the
+    # film's place, a quarter as high as the film stands there, it is the loop
+    ctl, stream, player, clock, q, state = heard_by_wave()
+    stream.weak_until, stream.film_clear = 99.0, 0.1
+    stream.wave = 0.25 * stream.wave
+    stream.anchor = (stream.anchor[0] + 0.34, stream.anchor[1])
+    seeks = len(player.seeks)
+    watch(ctl, clock, 1.0, state=state)
+    assert len(player.seeks) == seeks, "the film was moved onto a loop of its music"
+    print("watcher: skips of +10, -10 and +25 s followed in "
+          + ", ".join(f"{t:.1f}" for t in took) + " s by the waveform")
+
+
+def test_watch_believes_the_waveform_only_while_it_hears():
+    """The waveform's misses count only on a stream it hears. Another copy
+    of the film - heard by its spectrum, clearly, and not by its waveform -
+    pauses nothing and ends that; a pause on its word that was no stop ends
+    it for WATCH_WAVE_DOUBT, twice as long the next time."""
+    ctl, stream, player, clock, q, state = heard_by_wave()
+    stream.wave_heard = False                     # the stream goes over to another copy
+    watch(ctl, clock, 5.0, state=state)
+    assert player.playing and not ctl._wave_known(state), "another copy was taken for a stop"
+    stream.audible = False                        # talk hides it a moment: the slow evidence
+    watch(ctl, clock, 0.8, state=state)
+    assert player.playing, "a copy the waveform does not hear was paused on its word"
+    stream.audible = stream.wave_heard = True     # back to the first copy
+    watch(ctl, clock, 8.0, state=state)
+    assert ctl._wave_known(state)
+    # the film's own hiccup - its player froze for 2 s - is no mistake of the waveform's
+    player.anchor = (player.pos() - 2.0, clock())
+    watch(ctl, clock, 3.0, state=state)
+    assert in_sync(player, stream) and state["wave_wrong"] == 0 and ctl._wave_known(state)
+    for n in (1, 2):
+        # the film's dialogue with other music: a cue neither hears
+        stream.audible = stream.wave_heard = False
+        watch(ctl, clock, 0.8, state=state)
+        assert not player.playing
+        stream.audible = stream.wave_heard = True
+        watch(ctl, clock, 10.0, state=state)
+        assert in_sync(player, stream) and state["wave_wrong"] == n
+        assert not ctl._wave_known(state), "believed again at once after a pause that was no stop"
+        doubt = controller.WATCH_WAVE_DOUBT * 2 ** (n - 1)
+        watch(ctl, clock, doubt - 20.0, state=state)
+        assert not ctl._wave_known(state)
+        watch(ctl, clock, 20.0, state=state)
+        assert ctl._wave_known(state), "never believed again"
+    print("watcher: the waveform is believed only on a stream it hears - another copy pauses "
+          "nothing, a pause of its that was no stop silences it for 2 minutes, then 4")
+
+
+def test_watch_hears_empty_stretches():
+    """A stretch of the stream far quieter than it carries the film has no
+    film in it, whatever the correlations say - but not an underrun's gap,
+    nor a film that is itself quiet there."""
+    ctl, stream, player, clock, q, state = watching()
+    P, A = controller.audio_matcher.Presence, controller.audio_matcher
+    look, hop = np.zeros(9600, np.float32), A.HOP_S
+    real, above = controller.film_levels, np.zeros(34)
+    controller.film_levels = lambda path, samples, sr, at: above
+    try:
+        heard = P("heard", 0.0, 0.8, 0.0, 1.0, 0.5)
+        for i in range(30):                       # the stream 6 dB louder than the file, +-3 dB
+            above = 6.0 + 3.0 * np.sin(np.arange(34) + i)
+            state["weighed"] = 10.0 + 0.1 * i
+            assert ctl._watch_empty(state, heard, None, "f", look, 16000, 0.0, 10.1 + 0.1 * i) == 0.0
+        ducked, gap, stop = above - 15.0, above.copy(), above.copy()
+        gap[20:23] = -90.0                        # 90 ms of nothing: 3 whole frames
+        stop[24:] = -30.0                         # 0.16 s of a quiet room, up to now
+        state["weighed"] = 20.0
+        for x, want in ((ducked, 0), (gap, 0), (stop, 6)):
+            above = x
+            got = ctl._watch_empty(state, heard, None, "f", look, 16000, 0.0, 20.1)
+            assert abs(got - want * hop) < 1e-9, (got / hop, want)
+        assert abs(state["empty"] - (20.1 + 24 * hop)) < 1e-9
+    finally:
+        controller.film_levels = real
+    # before it pauses, the stretch is listened to alone: the film in it
+    # says the stream was turned down
+    kept, asked = A.film_presence, []
+    state["place"] = 0.0 - 20.1                   # (the film's place is where it plays)
+    try:
+        for state_of, ncc, clear, want in (("heard", 0.7, 0.5, True), ("heard", 0.5, 0.1, False),
+                                           ("missing", 0.1, 0.0, False)):
+            def alone(path, samples, sr, at, **kw):
+                asked.append((len(samples), round(at, 3)))
+                return P(state_of, 0.0, ncc, 0.0, 1.0, clear)
+            A.film_presence = alone
+            got = ctl._watch_turned_down(state, "f", look, 16000, 0.0, 20.1,
+                                         controller.WATCH_RULES["balanced"])
+            assert got is want, (state_of, clear, got)
+    finally:
+        A.film_presence = kept
+    assert asked[0] == (9600 - int(0.3 * 16000), 0.3), asked[0]
+    # film_levels itself: a stream 10 dB under the file, silent from half way
+    rng = np.random.default_rng(3)
+    film = (0.1 * rng.standard_normal(20 * A.SR)).astype(np.float32)
+    kept, A.film_block = A.film_block, lambda path, start: A._FilmBlock(0.0, film)
+    try:
+        i = 5 * A.SR
+        x = film[i:i + 9600] * 10 ** -0.5
+        x[4800:] *= 1e-3
+        for samples in (x, np.stack([x, x], 1)):
+            lv = controller.film_levels("f", samples, A.SR, 5.0)
+            assert abs(np.median(lv[:14]) + 10.0) < 2.5 and lv[22:].max() < -60.0, lv
+    finally:
+        A.film_block = kept
+    print("watcher: 0.1 s and more of a stream far quieter than the film would be counts as "
+          "empty; ducking and a 90 ms gap do not")
 
 
 def test_watch_obeys_play_by_hand():
@@ -1774,26 +2099,32 @@ def test_watch_corrects_drift():
     ctl, stream, player, clock, q, state = watching()
     player.anchor = (player.pos() + 0.13, clock())             # 0.13 s ahead
     n = len(player.seeks)
-    watch(ctl, clock, 1.0, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n + 1, "drift over 0.1 s was not corrected once"
     assert in_sync(player, stream)
     assert any("corrected -0.13 s drift" in m for m in statuses(q))
-    player.anchor = (player.pos() + 0.06, clock())             # within tolerance
+    slipped(stream, 0.06)                                      # and 60 ms: lips show it
     n = len(player.seeks)
-    watch(ctl, clock, 1.0, state=state)
-    assert len(player.seeks) == n, "drift under 0.1 s was 'corrected'"
+    watch(ctl, clock, 4.0, state=state)
+    assert len(player.seeks) == n, "moved on 4 s of sound"
+    watch(ctl, clock, 4.0, state=state)
+    assert len(player.seeks) == n + 1 and in_sync(player, stream)
+    player.anchor = (player.pos() + 0.02, clock())             # about what looks are good to
+    n = len(player.seeks)
+    watch(ctl, clock, 12.0, state=state)
+    assert len(player.seeks) == n, "20 ms was 'corrected' by looks"
     # heard, but not standing clear of other alignments - a voice that
     # passes for the film - moves nothing, however far off it says it is
     player.anchor = (player.pos() + 0.24, clock())
     stream.film_clear = 0.1
     n = len(player.seeks)
-    watch(ctl, clock, 1.0, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n, "an unclear look moved the film"
     stream.film_clear = 0.5
-    watch(ctl, clock, 1.0, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n + 1 and in_sync(player, stream)
-    print("watcher: 0.13 s of drift corrected, 0.06 s left alone, and drift only "
-          "an unclear look reports left alone too")
+    print("watcher: 0.13 s and 0.06 s of drift corrected, 0.02 s left alone, and drift "
+          "only an unclear look reports left alone too")
 
 
 def test_watch_judges_drift_by_the_centre():
@@ -1808,21 +2139,21 @@ def test_watch_judges_drift_by_the_centre():
     assert ctl._centre_count["on"], ctl._centre_count
     stream.mix_misses, stream.mix_lag = 0, 0.25           # the mix answers, 0.25 s off
     n = len(player.seeks)
-    watch(ctl, clock, 1.5, state=state)
+    watch(ctl, clock, 6.0, state=state)
     assert len(player.seeks) == n and in_sync(player, stream), \
         "the mix's music moved the film off the dialogue"
     player.anchor = (player.pos() + 0.13, clock())        # real drift: the centre hears it
-    watch(ctl, clock, 1.0, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n + 1 and in_sync(player, stream), \
         "drift the centre heard was not corrected to it"
     stream.centre = (0.2, 0.5)                            # the centre doesn't hear the film
     player.anchor = (player.pos() + 0.13, clock())
     n = len(player.seeks)
-    watch(ctl, clock, 1.0, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n, "a look whose centre missed the film moved it"
     assert state["mode"] == "playing"
     stream.centre = None                                  # a stretch whose centre is silent
-    watch(ctl, clock, 1.5, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n, "with no centre to judge by, the mix's music moved the film"
     print("watcher: drift judged by the film's centre - the mix's music 0.25 s off moves "
           "nothing, 0.13 s the centre hears is corrected, a look the centre misses counts "
@@ -1854,7 +2185,7 @@ def test_watch_listens_to_the_centre_once_the_copies_differ():
     assert stream.wide_centre and not any(stream.wide_centre), stream.wide_centre
     stream.mix_lag = 0.25                                  # the mix 0.25 s off, the centre not:
     n = len(player.seeks)                                  # judged by the mix, as before
-    watch(ctl, clock, 1.5, state=state)
+    watch(ctl, clock, 8.0, state=state)
     assert len(player.seeks) == n + 1 and in_sync(player, stream, 0.25), \
         "before its centre counts, a film's drift was not judged by its mix"
 
@@ -2416,6 +2747,757 @@ def test_watch_failures_reported():
     print("watcher: an unreadable film is reported once and said on its line")
 
 
+# ----------------------------------------------------------- keeping step
+
+def track(ctl, clock, seconds, events=(), state=None):
+    """Run track_step for `seconds` of simulated time; `events` are (after,
+    fn) pairs. Returns the tracker state, to go on from."""
+    state = state if state is not None else ctl.track_state()
+    start = clock.now
+    todo = sorted(events, key=lambda e: e[0])
+    while clock.now - start < seconds:
+        while todo and clock.now - start >= todo[0][0]:
+            todo.pop(0)[1]()
+        clock.now += ctl.track_step(state)
+    for _, fn in todo:
+        fn()
+    return state
+
+
+def tracking(ext=False):
+    """A synced film the tracker has listened to for 5 s, the watcher off."""
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled, ctl.auto_enabled = False, True
+    if ext:
+        ctl.external = player
+    run_sync(ctl, ctl.sync, "")
+    state = track(ctl, clock, 5.0)
+    assert not player.eased and player.playing
+    return ctl, stream, player, clock, q, state
+
+
+def slipped(stream, by):
+    """The stream's sound falls `by` s later from now on."""
+    stream.anchor = (stream.pos() - by, stream.clock())
+
+
+def off(player, stream, by=0.0):
+    return (player.pos() - (stream.pos() + by)) * 1000
+
+
+def test_tracker_keeps_the_film_in_step():
+    """The stream's sound slips tens of ms at a time (measured on real
+    streams); auto mode and the watcher leave anything under 0.1 s. The
+    tracker eases the film after it - by trims alone, once each."""
+    ctl, stream, player, clock, q, state = tracking()
+    seeks = len(player.seeks)
+    for by in (0.045, -0.03, 0.06):
+        n = len(player.eased)
+        at = clock.now
+        slipped(stream, by)
+        while len(player.eased) == n and clock.now - at < 20:
+            track(ctl, clock, 0.4, state=state)
+        took = clock.now - at
+        assert took < 4.0, f"a {by * 1000:+.0f} ms slip was followed after {took:.1f} s"
+        assert abs(off(player, stream)) < 1e-3, off(player, stream)
+        track(ctl, clock, 15.0, state=state)
+        assert len(player.eased) == n + 1, f"moved {len(player.eased) - n} times"
+    assert len(player.seeks) == seeks, "the tracker used a seek"
+    said = [m for m in controller.diagnostics.lines if "the stream's sound moved" in m]
+    assert len(said) == 3 and "-45 ms" in said[0], said
+    # a small error waits for more: 10 ms is put right only once 10 s agree
+    ctl, stream, player, clock, q, state = tracking()
+    slipped(stream, 0.010)
+    track(ctl, clock, 6.0, state=state)
+    assert not player.eased, "10 ms was moved on a few seconds of sound"
+    track(ctl, clock, 6.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3, player.eased
+    slipped(stream, 0.005)                    # and 5 ms never
+    track(ctl, clock, 40.0, state=state)
+    assert len(player.eased) == 1, player.eased
+    # sound that keeps moving is not chased (a browser catching up at 1.03x):
+    # one move, once it has settled
+    ctl, stream, player, clock, q, state = tracking()
+    began = clock.now
+    stream.slip = lambda t: 0.03 * min(max(t - began, 0.0), 4.0)
+    track(ctl, clock, 4.0, state=state)
+    assert not player.eased, f"chased a stream catching up: {player.eased}"
+    track(ctl, clock, 12.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream) - 120) < 1e-3, player.eased
+    print("tracker: 30-60 ms slips followed within 4 s by one trim each; 10 ms put right "
+          "after 10 s, 5 ms left; a stream catching up followed once, when it is done")
+
+
+def test_tracker_leaves_what_is_not_its_own():
+    # a nudge, a film lead, a picture lag: where the film belongs, not an error
+    ctl, stream, player, clock, q, state = tracking()
+    ctl.nudge(0.2)
+    ctl.film_lead = 0.012
+    ctl._shift(0.012)
+    track(ctl, clock, 15.0, state=state)
+    assert not player.eased and abs(off(player, stream, 0.212)) < 1e-3, player.eased
+    slipped(stream, 0.05)                      # ...kept through a move
+    track(ctl, clock, 6.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream, 0.212)) < 1e-3
+    # a step far over a slip's size may be a passage laid in elsewhere: 0.23 s
+    # for 3 s moves nothing, and lasting, it is followed once
+    ctl, stream, player, clock, q, state = tracking()
+    began = clock.now
+    stream.slip = lambda t: 0.23 if began <= t < began + 3.0 else 0.0
+    track(ctl, clock, 15.0, state=state)
+    assert not player.eased, player.eased
+    slipped(stream, 0.23)
+    track(ctl, clock, 12.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3, player.eased
+
+    def still(why, setup, **kw):
+        ctl, stream, player, clock, q, state = tracking(**kw)
+        slipped(stream, 0.045)
+        undo = setup(ctl, stream, player, clock)
+        track(ctl, clock, 10.0, state=state)
+        assert not player.eased, f"the tracker moved a film {why}"
+        return ctl, stream, player, clock, q, state, undo
+
+    def party(ctl, *_):
+        ctl.session = types.SimpleNamespace(stop_flag=threading.Event())
+    still("a watch party has", party)
+    still("that is paused", lambda c, s, p, k: p.pause())
+    still("while a sync listens", lambda c, s, p, k: setattr(c, "_busy", True))
+    still("no sync has lined up", lambda c, s, p, k: setattr(c, "_lined_up", None))
+    still("whose own picture is being timed", lambda c, s, p, k: setattr(c, "_hold_still", True))
+    still("that external VLC plays (45 ms is within its clock)", lambda *a: None, ext=True)
+    ctl, stream, player, clock, q, state = tracking(ext=True)
+    slipped(stream, 0.06)                      # ...60 ms is not, on more sound
+    track(ctl, clock, 3.0, state=state)
+    assert not player.eased
+    track(ctl, clock, 3.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3
+    still("with nothing asking for it", lambda c, s, p, k: setattr(c, "auto_enabled", False))
+    # ...but where a sync put it is made sure of, whatever is on: a skip of 0.7 s
+    # in the end of its recording
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled = ctl.auto_enabled = False
+    clock.now += 20
+    stream.before = (clock.now - 0.4, stream.anchor)
+    stream.anchor = (stream.pos() + 0.7, clock.now)
+    run_sync(ctl, ctl.sync, "")
+    track(ctl, clock, 5.0)
+    assert len(player.seeks) == 2 and abs(off(player, stream)) < 1e-3
+    ctl, stream, player, clock, q, state, _ = still(
+        "whose sound is known to be displaced",
+        lambda c, s, p, k: setattr(c, "_disp", {"d": 1.9, "seen": k() + 60}))
+    mac = controller.IS_MAC
+    try:
+        controller.IS_MAC = False              # the loopback hears the film itself there
+        ctl, *_ = still("that sounds in the recording", lambda c, s, p, k: c.set_mute(False))
+        ctl.set_mute(True)
+    finally:
+        controller.IS_MAC = mac
+    # with the watcher on, only while that follows the stream
+    for mode, moves in (("override", 0), ("paused", 0), ("playing", 1)):
+        ctl, stream, player, clock, q, state = tracking()
+        ctl.watch_enabled, ctl._watch_mode = True, mode
+        slipped(stream, 0.045)
+        track(ctl, clock, 8.0, state=state)
+        assert len(player.eased) == moves, (mode, player.eased)
+    # paused by hand while a look was judged: the epoch has moved on
+    ctl, stream, player, clock, q, state = tracking()
+    slipped(stream, 0.045)
+    clocked = player.clock
+
+    def pausing():
+        c = clocked()
+        player.pause()
+        return c
+    track(ctl, clock, 0.4, state=state)
+    player.clock = pausing
+    track(ctl, clock, 3.0, state=state)
+    assert not player.eased and not player.playing, "Space was undone by the tracker"
+    print("tracker: keeps nudges, leads and lags; leaves a passage 0.23 s out for 3 s, a paused "
+          "or unsynced film, parties, a film timed, displaced or heard itself, and Space alone")
+
+
+def test_nothing_chases_the_films_own_sound():
+    """With the film's sound on, the loopback hears the film where the film
+    is, a nudge or the speakers' delay off from where the stream is: each
+    correction moved that sound along, and the film walked away, 60 ms every
+    6 s, without end. Unmuted, nothing the watcher, the tracker or auto mode
+    hears moves it; and external VLC can be unmuted in its own window."""
+    mac = controller.IS_MAC
+    for ext, mute, sounding, moves in ((False, False, None, 0), (True, True, True, 0), (True, False, None, 0),
+                                       (True, False, False, 1), (False, True, None, 1)):
+        controller.IS_MAC = False
+        ctl, stream, player, clock, q, state = watching()
+        if ext:
+            ctl.external, player.sounding = player, lambda: sounding
+        ctl.set_mute(mute)
+        ctl.offset = 0.0
+        slipped(stream, 0.08)                   # (or the film's own sound, 80 ms late)
+        n, tracker = len(player.seeks) + len(player.eased), ctl.track_state()
+        try:
+            for _ in range(200):
+                clock.now += ctl.watch_step(state)
+                ctl.track_step(tracker)
+        finally:
+            controller.IS_MAC = mac
+        made = len(player.seeks) + len(player.eased) - n
+        assert (made > 0) == (moves > 0), (ext, mute, sounding, made)
+        locked = [e[1]["locked"] for e in list(q.queue) if e[0] == "lock"]
+        assert any(locked) == (moves > 0), "a film with its sound on was said to be in step"
+    # auto mode, a film nudged by 0.3 s: what it matches is the film itself
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    ctl.watch_enabled = False
+    ctl.nudge(0.3)
+    stream.anchor = (player.pos(), clock())     # (the loudest film the loopback hears)
+    n = len(player.seeks)
+    controller.IS_MAC = False
+    try:
+        ctl.set_mute(True)
+        ctl.set_mute(False)
+        ctl.auto_step(new_state())
+        assert len(player.seeks) == n, "auto mode followed the film's own sound"
+        ctl.set_mute(True)
+        ctl.auto_step(new_state())
+        assert len(player.seeks) == n + 1
+    finally:
+        controller.IS_MAC = mac
+    print("unmuted film: not chased by the watcher, the tracker or auto mode, in either player")
+
+
+def test_a_slip_leaves_nothing_behind():
+    """A copy whose music sits 0.25 s elsewhere for a while, under dialogue
+    that does not: while any of the sound is heard on the film's old line,
+    nothing slipped. Following a cue between two lines of talk, the film goes
+    back with the next, once; a stream that did slip is followed as ever."""
+    A = controller.audio_matcher
+
+    def two(stream, talks, music=0.25, conf=25.0):
+        def measure(path, samples, sr, at, reach=0.25):
+            true = stream.pos(samples.t0) - at
+            heard = [(40.0, true - music)] + ([(conf, true)] if talks(samples.t0) else [])
+            heard = [h for h in heard if abs(h[1]) <= reach]
+            return A.Offset(max(heard)[1], max(heard)[0]) if heard else None
+        A.measure_offset = measure
+    # someone always talks within 4 s: the music moves nothing
+    ctl, stream, player, clock, q, state = tracking()
+    began = clock.now
+    two(stream, lambda t: (t - began) % 4.0 < 1.5)
+    track(ctl, clock, 60.0, state=state)
+    assert not player.eased and abs(off(player, stream)) < 1e-3, player.eased
+    # nobody does for 8 s: followed, taken back, and not followed so soon again
+    ctl, stream, player, clock, q, state = tracking()
+    began = clock.now
+    two(stream, lambda t: (t - began) % 14.0 > 9.0)
+    track(ctl, clock, 9.0, state=state)
+    assert abs(off(player, stream) + 250) < 1e-3, off(player, stream)
+    track(ctl, clock, 3.5, state=state)
+    assert abs(off(player, stream)) < 1e-3, off(player, stream)
+    track(ctl, clock, 60.0, state=state)
+    assert len(player.eased) == 2 and abs(off(player, stream)) < 1e-3, player.eased
+    # what is left there is as faint as a loop's next beat: a slip after all
+    ctl, stream, player, clock, q, state = tracking()
+    two(stream, lambda t: True, conf=11.0)
+    track(ctl, clock, 8.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream) + 250) < 1e-3, player.eased
+    print("tracker: music that sits 0.25 s elsewhere under dialogue in its place does not take "
+          "the film along, or not for long")
+
+
+def test_tracker_does_not_follow_a_beat():
+    """One beat off its place the film's sound stands a fifth as high as at
+    it: not a line to follow, nor - with the film itself standing higher
+    further off - to start from."""
+    ctl, stream, player, clock, q, state = tracking()
+    A = controller.audio_matcher
+    real = A.measure_offset
+
+    def beat(path, samples, sr, at, reach=0.25):
+        true = stream.pos(samples.t0) - at
+        return (A.Offset(true, 50.0) if abs(true) <= reach else
+                A.Offset((true + 0.2) % 0.4 - 0.2, 11.0))
+    A.measure_offset = beat
+    slipped(stream, 0.55)
+    track(ctl, clock, 20.0, state=state)
+    assert not player.eased and len(player.seeks) == 1, (player.eased, player.seeks)
+    ctl._track_again(clock.now, True)           # nothing known yet of how high it should stand
+    ctl._track_confirm = False
+    track(ctl, clock, 20.0)
+    assert not player.eased, player.eased
+    # auto mode finds the film's sound elsewhere - a repeat, a second stream -
+    # while the tracker hears it where the film is: the film stays
+    A.measure_offset = real
+    ctl, stream, player, clock, q, state = tracking()
+    stream.sound_lag, n = 1.3, len(player.seeks)
+    listens = ctl._loopback()
+    listens.on_capture = lambda: setattr(       # (the tracker goes on meanwhile)
+        ctl, "_tracked", ctl._tracked[:2] + (clock.now + 3.5,) + ctl._tracked[3:])
+    ctl.auto_step(new_state())
+    assert len(player.seeks) == n, "auto mode moved a film the tracker hears in its place"
+    listens.on_capture, ctl._tracked = None, None
+    ctl.auto_step(new_state())
+    assert len(player.seeks) == n + 1
+    print("tracker: a drum loop's next beat is not followed, nor auto mode's find elsewhere "
+          "while the film is heard in its place")
+
+
+def test_tracker_and_the_film_windows_timing_take_turns():
+    """The film window's own picture is timed over 8 s: the tracker makes the
+    sync exact first, and moves nothing under the grab."""
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled, ctl.auto_enabled = False, True
+    saved = picture_fakes(ctl, clock, FakeFilm(), lambda t: player.pos() - (clock.now - t))
+    grab, sleep = ctl.grab, controller.time.sleep
+    state, held = ctl.track_state(), []
+
+    def grabbing(rect, seconds, width):
+        out = grab(rect, seconds, width)
+        slipped(stream, 0.05)                 # the stream slips under the grab
+        n = len(player.eased)
+        track(ctl, clock, 6.0, state=state)
+        held.append((ctl._hold_still, len(player.eased) == n))
+        return out
+
+    def meanwhile(dt):
+        clock.now += ctl.track_step(state) if ctl._track_refine and not ctl._busy else dt
+    grabbing.rects = grab.rects
+    ctl.grab = grabbing
+    controller.time.sleep = meanwhile
+    stream.coarse, stream.unclear = 0.021, 1
+    try:
+        run_sync(ctl, ctl.sync, "")
+        ctl.film_picture_rect = lambda: (0, 0, 640, 360)
+        ctl._time_film_worker(ctl._gen)       # (as the sync would have started it)
+        assert held and all(h == (True, True) for h in held), held
+        assert abs(player.eased[0] + 0.021) < 1e-9, player.eased
+        assert not ctl._hold_still
+        track(ctl, clock, 6.0, state=state)
+        assert abs(off(player, stream, ctl.placement_offset())) < 1e-3
+    finally:
+        restore_picture_fakes(saved)
+        controller.time.sleep = sleep
+    print("tracker: makes a sync exact before the film window is timed, and holds still while it is")
+
+
+def test_tracker_waits_out_a_late_clock():
+    """libvlc's reports can come 0.05-0.15 s late, a few in a row now and
+    then: the player's clock then puts the film that far behind."""
+    ctl, stream, player, clock, q, state = tracking()
+    right, late = player.clock, [0.0]
+    player.clock = lambda: (lambda c: c and (c[0] - late[0], c[1]))(right())
+    for _ in range(3):
+        track(ctl, clock, 6.0, state=state)
+        late[0] = 0.065
+        track(ctl, clock, 0.5, state=state)
+        late[0] = 0.0
+    track(ctl, clock, 3.0, state=state)
+    assert not player.eased, f"moved by a late report: {player.eased}"
+    slipped(stream, 0.045)
+    track(ctl, clock, 4.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3
+    print("tracker: a player's clock 65 ms late for half a second moves nothing")
+
+
+def test_tracker_follows_music_only_with_the_dialogue():
+    """A copy that sounds different (_centre_on) has music elsewhere, cue by
+    cue: a big step of its mix is followed only once its dialogue made it."""
+    ctl, stream, player, clock, q, state = tracking()
+    ctl._centre_count = {"path": ctl.video_path, "on": True}
+    slipped(stream, 0.2)
+    ctl._dialogue = (clock.now + 6.0, stream.pos() + 0.2 - clock.now)     # it did not move
+    track(ctl, clock, 20.0, state=state)
+    assert not player.eased, "followed the music off the dialogue"
+    ctl._dialogue = (clock.now, stream.pos() - clock.now)
+    track(ctl, clock, 2.0, state=state)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3, player.eased
+    print("tracker: in a copy that sounds different, a 0.2 s step waits for the dialogue")
+
+
+def test_tracker_says_how_it_holds():
+    ctl, stream, player, clock, q, state = tracking()
+    locks = lambda: [e[1] for e in drain(q) if e[0] == "lock"]
+    got = locks()
+    assert got[-1]["locked"] and abs(got[-1]["error"]) < 1e-6 and got[-1]["at"] <= clock.now, got
+    track(ctl, clock, 30.0, state=state)
+    assert 8 <= len(locks()) <= 11, "one every 3 s was asked for"
+    slipped(stream, 0.045)
+    track(ctl, clock, 1.0, state=state)
+    got = locks()
+    assert not got[-1]["locked"] and abs(got[-1]["error"] - 0.045) < 1e-6, got
+    track(ctl, clock, 5.0, state=state)
+    assert locks()[-1]["locked"]
+    player.pause()
+    track(ctl, clock, 5.0, state=state)
+    got = locks()
+    assert len(got) == 1 and not got[0]["locked"] and got[0]["error"] is None, got
+    print("tracker: says how far off the film is, every 3 s and at once when that changes")
+
+
+def test_watcher_and_auto_mode_leave_the_film_to_the_tracker():
+    ctl, stream, player, clock, q, state = tracking()
+    slipped(stream, 0.15)
+    track(ctl, clock, 1.0, state=state)
+    n = len(player.seeks)
+    ctl.auto_step(new_state())
+    assert len(player.seeks) == n, "auto mode moved a film the tracker had in hand"
+    clock.now += controller.TRACK_FRESH + 1         # ...which it has lost since
+    ctl.auto_step(new_state())
+    assert len(player.seeks) == n + 1 and abs(off(player, stream)) < 1e-3
+    ctl, stream, player, clock, q, state = watching()
+    ctl._tracked = (ctl.video_path, player, clock.now + 100)
+    slipped(stream, 0.15)
+    n = len(player.seeks)
+    watch(ctl, clock, 8.0, state=state)
+    assert len(player.seeks) == n, "the watcher moved a film the tracker had in hand"
+    print("tracker: the watcher and auto mode leave it the errors it can measure")
+
+
+def test_tracker_makes_a_resume_exact():
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    watch(ctl, clock, 5.0, state=state)
+    assert not player.playing
+    stream.play()
+    watch(ctl, clock, 1.5, state=state)
+    assert player.playing and ctl._track_refine
+    player.anchor = (player.pos() + 0.009, clock())       # a look of 0.6 s is only so good
+    track(ctl, clock, 5.0)
+    assert len(player.eased) == 1 and abs(off(player, stream)) < 1e-3, player.eased
+    assert not ctl._track_refine
+    print("tracker: a resume 9 ms out is made exact at once")
+
+
+# ------------------------------------------------- decisions gone stale
+
+def test_tracker_confirms_where_a_sync_put_the_film():
+    """A skip or a stall inside a sync's recording (0.7 s, with no silence in
+    it) leaves a trusted match that is wrong at the recording's end. What the
+    stream plays next says so, whatever put the film there."""
+    def broken(ctl, stream, clock, skip, ago):
+        # the stream skipped (or stalled, skip < 0) `ago` s before now
+        stream.before = (clock.now - ago, stream.anchor)
+        stream.anchor = (stream.pos() + skip, clock.now)
+    for skip in (0.7, -0.7, 2.4, 0.3):
+        for ago in (0.4, 2.0):          # past the recording's last piece, and well inside it
+            ctl, stream, player, clock, q = make()
+            ctl.watch_enabled, ctl.auto_enabled = False, True
+            clock.now += 20
+            broken(ctl, stream, clock, skip, ago)
+            run_sync(ctl, ctl.sync, "")
+            if ago == 0.4:
+                assert abs(off(player, stream) + skip * 1000) < 1e-3, off(player, stream)
+            state = track(ctl, clock, 4.0)
+            assert abs(off(player, stream)) < 1e-3, \
+                f"a {skip:+.1f} s break {ago} s before the end: {off(player, stream):+.0f} ms off"
+            seeks = len(player.seeks)
+            assert seeks == (2 if ago == 0.4 and abs(skip) > controller.TRACK_REACH else 1)
+            # ...and once is enough: later it is the watcher's and auto mode's again
+            stream.anchor = (stream.pos() + 0.7, clock.now)
+            track(ctl, clock, 10.0, state=state)
+            assert len(player.seeks) == seeks
+    # auto mode's own correction, onto the line of before a skip in its recording
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled, ctl.auto_enabled = False, True
+    run_sync(ctl, ctl.sync, "")
+    state = track(ctl, clock, 5.0)
+    stream.anchor = (stream.pos() + 5.0, clock.now)
+    ctl._loopback().on_capture = lambda: (
+        setattr(ctl._loopback(), "on_capture", None),
+        setattr(stream, "before", (clock.now + 3.0, stream.anchor)),
+        setattr(stream, "anchor", (stream.pos() + 0.7, clock.now)))
+    ctl.auto_step(new_state())
+    assert abs(off(player, stream) + 700) < 1e-3, off(player, stream)
+    track(ctl, clock, 4.0, state=state)
+    assert abs(off(player, stream)) < 1e-3, off(player, stream)
+    # one stray result moves nothing, nor does a film paused meanwhile, nor a
+    # copy whose sound is known to sit elsewhere
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled, ctl.auto_enabled = False, True
+    run_sync(ctl, ctl.sync, "")
+    began = clock.now
+    stream.slip = lambda t: 1.4 if t < began + 0.6 else 0.0
+    track(ctl, clock, 6.0)
+    assert len(player.seeks) == 1 and not player.eased, (player.seeks, player.eased)
+    for known in (lambda c: setattr(c, "_centre_count", {"path": c.video_path, "on": True}),
+                  lambda c: setattr(c, "_disp", {"d": 0.7, "seen": 1e9})):
+        ctl, stream, player, clock, q = make()
+        ctl.watch_enabled, ctl.auto_enabled = False, True
+        clock.now += 20
+        broken(ctl, stream, clock, 0.7, 0.4)
+        run_sync(ctl, ctl.sync, "")
+        known(ctl)
+        track(ctl, clock, 8.0)
+        assert len(player.seeks) == 1, "followed displaced sound"
+    print("tracker: a skip or a stall of 0.3-2.4 s inside a sync's or a check's recording is put "
+          "right from what comes after it, once; a stray result or displaced sound is not")
+
+
+def test_watch_moves_nothing_on_a_displaced_passage():
+    """Looks 0.1 s apart share most of their sound: three of them agreeing
+    moved the film onto a passage 0.23 s out of place for 0.7 s in 8 of 12
+    tries. (The tracker hears nothing here: the watcher's own drift.)"""
+    for lasts, moves in ((0.7, 0), (3.0, 0), (60.0, 1)):
+        ctl, stream, player, clock, q, state = watching()
+        n, began = len(player.seeks), clock.now
+        lag = lambda: 0.23 if clock.now < began + lasts else 0.0
+        step = ctl.watch_step
+
+        def look(st):
+            stream.sound_lag = lag()
+            return step(st)
+        ctl.watch_step = look
+        watch(ctl, clock, 12.0, state=state)
+        assert len(player.seeks) - n == moves, \
+            f"0.23 s out for {lasts} s moved the film {len(player.seeks) - n} times"
+    print("watcher: a passage 0.23 s out of place for up to 3 s moves nothing; a lasting one "
+          "is followed once")
+
+
+def test_sync_goes_by_what_came_after_a_break():
+    """Sync pressed within seconds of a stop or a jump: the recording begins
+    before it, and used to put the film on the old line."""
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    clock.now += 20
+    stream.pause()                             # a silent stop of 5 s,
+    clock.now += 5
+    stream.play()
+    stream.silences.append(clock.now)
+    stream.before = (clock.now, (stream.pos() - 15.0, clock.now - 20.0))
+    clock.now += 2.0                           # Sync pressed 2 s after it
+    run_sync(ctl, ctl.sync, "")
+    assert abs(off(player, stream)) < 1e-3, f"on the old line, {off(player, stream):+.0f} ms off"
+    # a recording with 4 s after its break is used at once
+    clock.now = stream.silences[-1] + 4.5
+    heard = clock.now
+    run_sync(ctl, ctl.sync, "")
+    assert clock.now == heard and abs(off(player, stream)) < 1e-3
+    # a jump makes no silence: the film is not where the match says any more
+    for jump in (-30.0, 12.0):
+        ctl, stream, player, clock, q = make()
+        run_sync(ctl, ctl.sync, "")
+        clock.now += 20
+        stream.before = (clock.now, stream.anchor)
+        stream.anchor = (stream.pos() + jump, clock.now)
+        clock.now += 2.5
+        run_sync(ctl, ctl.resync, "")
+        assert abs(off(player, stream)) < 1e-3, f"jump {jump:+.0f}: {off(player, stream):+.0f} ms"
+        assert any("the stream jumped" in m for m in controller.diagnostics.lines)
+    # auto mode's recording reaching back past a stop the watcher followed
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled = False
+    run_sync(ctl, ctl.sync, "")
+    clock.now += 20
+
+    def stop_and_return():
+        ctl._loopback().on_capture = None
+        stream.before = (clock.now + 3.0, stream.anchor)
+        stream.anchor = (stream.pos() + 1.0, clock.now + 3.0)     # stopped at +1, back at +3
+        clock.now += 3.2
+        ctl._unbroken = clock.now - 0.2
+        player.sync_seek(stream.pos(), clock.now, 0.0)            # (the watcher's resume)
+    ctl._loopback().on_capture = stop_and_return
+    n = len(player.seeks) + 1
+    ctl.auto_step(new_state())
+    assert len(player.seeks) == n and abs(off(player, stream)) < 1e-3, \
+        "auto mode put the film back where the stream was before it stopped"
+    print("sync: pressed 2 s after a stop or a jump, it goes by what came after; auto mode "
+          "too")
+
+
+def test_a_films_own_silence_is_no_break():
+    """A clean track is digitally silent between two lines, and so is its
+    stream. Taken for a stop, each such silence began a sync's recording
+    afresh: 15 s of waiting for what the first 6 s, heard already, will do."""
+    ctl, stream, player, clock, q = make()
+    clock.now += 20
+    stream.silences = [clock.now - s for s in (5.0, 3.5, 1.2)]
+    stream.film_silent = True
+    pressed = clock.now
+    run_sync(ctl, ctl.sync, "")
+    assert clock.now == pressed and abs(off(player, stream)) < 1e-3, clock.now - pressed
+    ctl.auto_step(new_state())
+    assert clock.now - pressed < 5.0, "auto mode listened again and again"
+    # the same silences where the film has sound are stops: heard afresh from the last on
+    ctl, stream, player, clock, q = make()
+    clock.now += 20
+    stream.silences, pressed = [clock.now - 1.2], clock.now
+    run_sync(ctl, ctl.sync, "")
+    assert clock.now - pressed > 2.0 and abs(off(player, stream)) < 1e-3
+    print("sync: silence the film has too is no break in the stream; silence it has not, is")
+
+
+def test_nudge_made_while_a_sync_listens_is_kept():
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    go = press(ctl, ctl.resync, "")
+    ctl.nudge(0.08)
+    ctl.picture_lags, ctl.stream_key = {"s": {"lag": 0.1}}, "s"
+    ctl.set_line_up("picture")
+    go()
+    assert abs(off(player, stream, 0.08 - 0.1)) < 1e-3, \
+        f"{off(player, stream):+.0f} ms, where +80 - 100 was asked for"
+    print("sync: a nudge and a line-up chosen while it listened are kept")
+
+
+def test_a_decision_is_dropped_once_the_film_has_moved():
+    look = lambda: controller.audio_matcher.film_presence
+    # Space while the look that corrects drift is judged: stays paused
+    ctl, stream, player, clock, q, state = watching()
+    slipped(stream, 0.2)
+    real, n = look(), len(player.seeks)
+
+    def judged(*a, **k):
+        r = real(*a, **k)
+        if len(state["drift"]) == controller.WATCH_DRIFT_LOOKS - 1:
+            player.pause()
+        return r
+    controller.audio_matcher.film_presence = judged
+    for _ in range(90):
+        clock.now += ctl.watch_step(state)
+        if not player.playing:
+            break
+    assert not player.playing and len(player.seeks) == n, "Space was undone by a drift correction"
+    # ...and the look that would have paused it: the pause is the user's
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    real = look()
+
+    def judged(*a, **k):
+        r = real(*a, **k)
+        if state["since"] is not None:         # (the look after the first miss)
+            player.pause()
+        return r
+    controller.audio_matcher.film_presence = judged
+    for _ in range(12):
+        clock.now += ctl.watch_step(state)
+    controller.audio_matcher.film_presence = real
+    stream.play()
+    watch(ctl, clock, 5.0, state=state)
+    assert not player.playing, "a film paused by hand was played when the stream came back"
+    # Play while a look that would resume it is judged: it is his now
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    watch(ctl, clock, 4.0, state=state)
+    stream.play()
+    real = look()
+
+    def judged(*a, **k):
+        r = real(*a, **k)
+        if state["cand"] is not None and not player.playing:
+            player.moves += 1
+            player.anchor, player.playing = (player.pos(), clock()), True
+        return r
+    controller.audio_matcher.film_presence = judged
+    n = len(player.seeks)
+    for _ in range(12):
+        clock.now += ctl.watch_step(state)
+        if player.playing:
+            break
+    assert player.playing and len(player.seeks) == n and state["mode"] == "paused"
+    clock.now += ctl.watch_step(state)
+    assert state["mode"] == "override"
+    # the watcher pauses between auto mode's decision and its seek
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    slipped(stream, 0.2)
+    n = len(player.seeks)
+    ctl._log = lambda *a, **k: player.pause()
+    ctl.auto_step(new_state())
+    assert not player.playing and len(player.seeks) == n, "auto mode played a paused film"
+    print("stale decisions: Space, Play and the watcher's pause outlast a look or a check that "
+          "was being judged")
+
+
+def test_auto_mode_finds_a_stream_that_moved_far():
+    ctl, stream, player, clock, q = make()
+    ctl.watch_enabled, ctl.auto_enabled = False, True
+    run_sync(ctl, ctl.sync, "")
+    clock.now += 700
+    drain(q)
+    for jump, within in ((-90.0, 90), (3000.0, 200)):
+        stream.anchor = (stream.pos() + jump, clock())
+        state, began, n = new_state(), clock.now, len(player.seeks)
+        while abs(off(player, stream)) > 1 and clock.now - began < 600:
+            clock.now += ctl.auto_step(state)
+        assert clock.now - began < within, \
+            f"a {jump:+.0f} s jump: {off(player, stream) / 1000:+.0f} s off after " \
+            f"{clock.now - began:.0f} s"
+        assert len(player.seeks) == n + 1
+        said = statuses(q)
+        assert any("looking further" in s for s in said), said
+    # a far match no second look confirms moves nothing
+    stream.audible = False
+    find = controller.audio_matcher.find_match_audio
+    S, Z = 3 * controller.audio_matcher.SCORE_OK, 3 * controller.audio_matcher.Z_OK
+    spots = iter(range(200, 4000, 111))
+
+    def stray(path, feats, lo=None, hi=None, progress=None, **kw):
+        if lo is not None and hi - lo < 1000:
+            return lo, 0.0, 0.0
+        return float(next(spots)), S, Z
+    controller.audio_matcher.find_match_audio = stray
+    state, n = new_state(), len(player.seeks)
+    for _ in range(20):
+        clock.now += ctl.auto_step(state)
+    controller.audio_matcher.find_match_audio = find
+    assert len(player.seeks) == n, "a stray match moved the film across itself"
+    print("auto mode: a stream that skipped 90 s back or 50 min on is found again, and said to "
+          "be looked for; one stray match moves nothing")
+
+
+def test_wide_search_match_that_stands_still_is_refused():
+    """A wide search that keeps matching one spot of the film while the clock
+    runs on (a loop of music over a stopped stream) used to play the film
+    from there each time."""
+    ctl, stream, player, clock, q, state = watching()
+    stream.pause()
+    watch(ctl, clock, 2.0, state=state)
+    find = controller.audio_matcher.find_match_audio
+    S, Z = 3 * controller.audio_matcher.SCORE_OK, 3 * controller.audio_matcher.Z_OK
+    spot = stream.pos() + 30.0
+    controller.audio_matcher.find_match_audio = lambda *a, **k: (spot, S, Z)
+    n = len(player.seeks)
+    watch(ctl, clock, 60.0, state=state)
+    assert len(player.seeks) == n + 1, f"played from the same spot {len(player.seeks) - n} times"
+    assert not player.playing
+    # the stream itself, near there: it moves with the clock
+    controller.audio_matcher.find_match_audio = find
+    stream.anchor, stream.playing = (spot + 2.0, clock()), True
+    stream.repeat = None
+    state["pp"], state["heard"] = 5000.0, state["far_tried"]     # out of the close looks' reach
+    watch(ctl, clock, 40.0, state=state)
+    assert player.playing and abs(off(player, stream)) < 1e-3, (state["mode"], off(player, stream))
+    print("watcher: a wide match that stands still while the clock runs is followed once; the "
+          "stream itself, near there, is")
+
+
+def test_where_a_recording_broke():
+    """The real _silences and _longest_gap, which the fakes stand in for."""
+    sr = 48000
+    sound = (0.1 * np.random.default_rng(6).standard_normal(6 * sr)).astype(np.float32)
+
+    def rec(*silent):
+        x = sound.copy()
+        for a, b in silent:
+            x[int(a * sr):int(b * sr)] = 0.0
+        return x
+
+    def near(got, *want):
+        assert len(got) == len(want) and all(
+            abs(g - w) < 0.051 for a, b in zip(got, want) for g, w in zip(a, b)), (got, want)
+    near(REAL_SILENCES(rec(), sr))
+    near(REAL_SILENCES(rec((1.0, 1.5), (2.0, 2.4)), sr), (1.0, 1.5), (2.0, 2.4))
+    assert REAL_SILENCES(rec((5.5, 6.0)), sr)[-1][1] == 6.0
+    near(REAL_SILENCES(rec((3.0, 3.1)), sr))               # a 0.1 s gap is no stop
+    assert REAL_LONGEST_GAP(rec(), sr) == 0.0
+    assert abs(REAL_LONGEST_GAP(rec((1.0, 1.04), (2.0, 2.02)), sr) - 0.04) < 0.006
+    stereo = np.stack([rec((1.0, 1.5)), rec((1.2, 1.5))], 1)
+    near(REAL_SILENCES(stereo, sr), (1.2, 1.5))
+    assert abs(REAL_LONGEST_GAP(stereo, sr) - 0.3) < 0.006
+    print("a recording's silences and longest gap: found, in mono and stereo")
+
+
 def test_line_thread_safety_and_epoch():
     """A3: concurrent _line mutations/reads never raise, and a displaced-sound
     search from an older _line_epoch is discarded after _line_break()."""
@@ -2558,20 +3640,19 @@ def test_stale_workers_and_failed_switch():
     ctl.watch_step(state)
     assert ctl.video_path == "film_b.mkv" and len(player.seeks) == seeks
 
-    # 4. Film B loaded mid _refine_worker
+    # 4. Film B loaded while the tracker makes a sync exact
     ctl, stream, player, clock, q = make()
     stream.coarse, stream.unclear = 0.021, 1
-    looks = []
-
-    def swap_on_refine():
-        looks.append(1)
-        if len(looks) == 2:
-            ctl.load_file("film_b.mkv")
-
-    ctl._loopback().on_capture = swap_on_refine
+    ctl.watch_enabled = False
     run_sync(ctl, ctl.sync, "")
-    assert ctl.video_path == "film_b.mkv" and not player.nudges, \
-        f"stale refine nudged Film B: {player.nudges}"
+    st = track(ctl, clock, 0.4)
+    ctl._loopback().on_capture = lambda: ctl.load_file("film_b.mkv")
+    ctl.track_step(st)
+    player.anchor, player.playing = (0.0, clock()), True
+    ctl._loopback().on_capture = None
+    track(ctl, clock, 10.0, state=st)
+    assert ctl.video_path == "film_b.mkv" and not player.nudges and not player.eased, \
+        f"the tracker moved Film B: {player.eased}"
 
     # 5. Failed use_embedded() keeps self.player on external
     ctl, stream, embedded, external, q = switchable()
@@ -2628,7 +3709,7 @@ def test_controller_hardening():
     ctl.reset_offset()
     assert ctl.offset == 0.0 and abs(player.nudges[-1] + 0.25) < 1e-9, player.nudges
 
-    # 2. Silence-while-settling resets missing/not_heard when sound returns
+    # 2. Silence-while-settling no longer counts once sound returns
     ctl, stream, player, clock, q, state = watching()
     player.settle = 5.0
     stream.pause()
@@ -2638,10 +3719,10 @@ def test_controller_hardening():
     assert player.settling()
     stream.pause()
     clock.now += ctl.watch_step(state)   # 1 silent look while settling
-    assert state["missing"] >= 1
+    assert state["odds"][0] > controller.WATCH_THERE[0] + 1.0, state["odds"]
     stream.play()
     clock.now += ctl.watch_step(state)   # sound returns while still settling
-    assert state["missing"] == 0 and state["not_heard"] == 0, state
+    assert state["odds"] == controller.WATCH_THERE and state["since"] is None, state
 
     # 3. close() stops external player even when embedded is active
     ctl, stream, embedded, external, q = switchable()
@@ -2778,6 +3859,208 @@ def test_controller_hardening():
     print("controller hardening: reset_offset, settling reset, close external, config checks, "
           "clock-jump reject, parse_time, pure session_running, external _load_gen")
 
+def test_sync_looks_further_than_its_hint():
+    """A hint from another evening, a stream further off than a resync looks,
+    a hint past the film's end: the whole film is searched before a sync gives
+    up, and only a match that passes is taken from there."""
+    ctl, stream, player, clock, q = make()
+    asked = []
+    real = controller.audio_matcher.find_match_audio
+
+    def find(path, feats, lo=None, hi=None, progress=None, centre=False):
+        asked.append((lo, hi))
+        return real(path, feats, lo, hi, progress=progress, centre=centre)
+    controller.audio_matcher.find_match_audio = find
+    try:
+        # the stream is at 10:00, the hint says 1:00:00
+        run_sync(ctl, ctl.sync, "1:00:00")
+        assert asked[-1] == (None, None), asked
+        assert len(player.seeks) == 1 and abs(player.pos() - stream.pos()) < 0.05, player.seeks
+        assert [e[1]["trusted"] for e in drain(q) if e[0] == "synced"] == [True]
+        # nothing to hear: the whole film does not make a weak match good, and
+        # a film with a place keeps it
+        stream.audible = False
+        where = player.pos() - clock.now
+        run_sync(ctl, ctl.sync, "1:00:00")
+        assert len(player.seeks) == 1 and abs(player.pos() - clock.now - where) < 1e-6
+        assert [e[1]["applied"] for e in drain(q) if e[0] == "synced"] == [False]
+        # found where the hint says: no whole-film search
+        stream.audible = True
+        asked.clear()
+        run_sync(ctl, ctl.sync, "10:30")
+        assert asked and all(lo is not None for lo, _hi in asked), asked
+
+        def past_the_end(path, feats, lo=None, hi=None, progress=None, centre=False):
+            if lo is not None:
+                raise controller.matcher.MatchError("Search window is shorter than the recording.")
+            return real(path, feats, lo, hi, progress=progress, centre=centre)
+        controller.audio_matcher.find_match_audio = past_the_end
+        drain(q)
+        run_sync(ctl, ctl.sync, "9:00:00")
+        said = drain(q)
+        assert [e[1]["trusted"] for e in said if e[0] == "synced"] == [True], said
+    finally:
+        controller.audio_matcher.find_match_audio = real
+    print("sync: a stale hint falls back to the whole film")
+
+
+def test_sync_tries_the_films_other_soundtracks():
+    """A sync that finds nothing listens to the film's other soundtracks - near
+    the hint, then whole, the one already heard left out - and keeps the one the
+    stream plays. If none is, it goes back to the first and does not go through
+    them again at every press; nor at all once the film was found in one."""
+    ctl, stream, player, clock, q = make()
+    am = controller.audio_matcher
+    saved = am.find_match_audio, am.soundtracks, am.is_heard
+    real = saved[0]
+    heard = []
+    plays = [9]                      # the soundtrack the stream plays: none of them
+
+    def find(path, feats, lo=None, hi=None, progress=None, centre=False):
+        heard.append((am.soundtrack(path), lo is None))
+        if am.soundtrack(path) != plays[0]:
+            return 7.0, 0.2 * am.SCORE_OK, 0.6 * am.Z_OK
+        return real(path, feats, lo, hi, progress=progress, centre=centre)
+    am.find_match_audio, am.soundtracks, am.is_heard = find, lambda path: 3, lambda path, n: n == 0
+    try:
+        run_sync(ctl, ctl.sync, "9:00")
+        others = [h for h in heard if h[0] is not None]
+        assert others == [(1, False), (2, False), (1, True), (2, True)], heard
+        assert am.soundtrack("film.mkv") is None
+        heard.clear()
+        run_sync(ctl, ctl.sync, "")
+        assert {n for n, _ in heard} == {None}, heard       # not again so soon
+        clock.now += controller.TRACKS_AGAIN
+        plays[0] = 2
+        drain(q)
+        run_sync(ctl, ctl.sync, "")
+        assert am.soundtrack("film.mkv") == 2, heard
+        assert abs(player.pos() - stream.pos()) < 0.05
+        assert [e[1]["trusted"] for e in drain(q) if e[0] == "synced"] == [True]
+        plays[0] = 9
+        clock.now += controller.TRACKS_AGAIN
+        heard.clear()
+        run_sync(ctl, ctl.sync, "")
+        assert {n for n, _ in heard} == {2}, heard           # known: the stream is at fault
+    finally:
+        am.find_match_audio, am.soundtracks, am.is_heard = saved
+        am.listen_to("film.mkv", None)
+    print("sync: the film's other soundtracks are tried, the one that matches is kept")
+
+
+def test_a_sync_can_be_stopped():
+    """Stopped in the middle of a long search, a sync ends at the search's next
+    step, leaves the film alone, and gives the buttons back."""
+    ctl, stream, player, clock, q = make()
+    am = controller.audio_matcher
+    real, steps = am.find_match_audio, []
+    assert not ctl.stop_sync()                    # nothing to stop
+
+    def find(path, feats, lo=None, hi=None, progress=None, centre=False):
+        for k in range(12):
+            steps.append(k)
+            progress(f"Listening through {k}")
+            if k == 2:
+                assert ctl.stop_sync()
+        raise AssertionError("searched on after the stop")
+    am.find_match_audio = find
+    try:
+        run_sync(ctl, ctl.sync, "")
+    finally:
+        am.find_match_audio = real
+    said = drain(q)
+    assert steps == [0, 1, 2, 3] and not player.seeks and not ctl.busy, steps
+    assert said[-1] == ("busy_off",) and not any(e[0] == "synced" for e in said)
+    assert "stopped" in [e[1] for e in said if e[0] == "status"][-1]
+    run_sync(ctl, ctl.sync, "")                   # and the next one is as ever
+    assert len(player.seeks) == 1
+    print("sync: it can be stopped, and the film is left alone")
+
+
+def test_the_film_is_told_from_the_stream_on_a_mac():
+    """Unmuted, the film is in what is heard - except by the Mac's own recorder,
+    which leaves StreamSync out."""
+    ctl, *_ = make()
+    cap = controller.audio_capture
+    saved = controller.IS_MAC, cap.tap_supported
+    try:
+        ctl._film_muted = False
+        for mac, tap, device, apart in ((False, False, "", False), (True, True, "", True),
+                                        (True, True, cap.SYSTEM_AUDIO, True),
+                                        (True, True, "BlackHole 2ch", False),
+                                        (True, False, "", False)):
+            controller.IS_MAC, cap.tap_supported = mac, lambda tap=tap: tap
+            ctl.audio_device = device
+            assert ctl._film_heard() is (not apart), (mac, tap, device)
+        ctl._film_muted = True
+        assert ctl._film_heard() is False
+    finally:
+        controller.IS_MAC, cap.tap_supported = saved
+    print("unmuted film: heard by a loopback, BlackHole or a microphone, not by the Mac's recorder")
+
+
+def test_the_watcher_waits_after_the_trackers_seek():
+    """The tracker has put the film where part of the stream's sound is: for a
+    while the waveform's silence is no stop (the two moved it to and fro)."""
+    ctl, *_ = make()
+    state = ctl.watch_state()
+    state["wave"].extend([True] * 50)
+    state["weighed"] = 500.0
+    assert ctl._wave_known(state)
+    ctl._wave_doubt = 500.0 + controller.WATCH_WAVE_DOUBT
+    assert not ctl._wave_known(state)
+    state["weighed"] = ctl._wave_doubt
+    assert ctl._wave_known(state)
+    print("watcher: gives the waveform's silence no weight just after the tracker moved the film")
+
+
+def test_auto_mode_names_another_speed():
+    """Auto mode that gives up on a stream at another speed says that, not
+    that the film can't be read."""
+    ctl, _stream, _player, _clock, q = make()
+    state = new_state()
+    for _ in range(controller.AUTO_FAIL_GIVEUP):
+        ctl._auto_failed(state, controller.audio_matcher.OtherSpeed(25 / 23.976))
+    said = [e[1] for e in drain(q) if e[0] == "auto_off"]
+    assert len(said) == 1 and "another speed" in said[0] and "can't read" not in said[0], said
+    print("auto mode: another speed is named as such")
+
+
+def test_the_film_outlives_its_drive():
+    """A film whose drive is away at one start stays the saved film; a damaged
+    settings file is put aside and said, not written over in silence."""
+    real = controller.CONFIG_PATH
+    folder = Path(tempfile.mkdtemp())
+    try:
+        controller.CONFIG_PATH = folder / "settings.json"
+        film = folder / "film.mkv"
+        ctl, _stream, _player, _clock, _q = make()
+        ctl.video_path = None
+        controller.CONFIG_PATH.write_text(json.dumps({"video_path": str(film)}), encoding="utf-8")
+        assert ctl.film_to_restore(ctl.load_config()) is None
+        assert ctl.missing_film == str(film)
+        ctl.save_config({})
+        saved = json.loads(controller.CONFIG_PATH.read_text(encoding="utf-8"))
+        assert saved["video_path"] == str(film), saved["video_path"]
+        film.write_bytes(b"x")                      # the drive is back
+        assert ctl.film_to_restore(ctl.load_config()) == str(film)
+        assert ctl.missing_film is None
+        ctl.missing_film = str(film)                # another film opened meanwhile
+        ctl.video_path = "other.mkv"
+        ctl.save_config({})
+        saved = json.loads(controller.CONFIG_PATH.read_text(encoding="utf-8"))
+        assert saved["video_path"] == "other.mkv"
+        controller.CONFIG_PATH.write_text('{"video_path": "fil', encoding="utf-8")
+        controller.diagnostics.lines.clear()
+        assert ctl.load_config() == {}
+        assert (folder / "settings.json.bad").read_text(encoding="utf-8") == '{"video_path": "fil'
+        assert any("damaged" in line for line in controller.diagnostics.lines)
+    finally:
+        controller.CONFIG_PATH = real
+        shutil.rmtree(folder, ignore_errors=True)
+    print("settings: a film whose drive is away stays saved, a damaged file is kept")
+
+
 def main():
     test_nudged_film_left_alone()
     test_drift_corrected()
@@ -2814,6 +4097,11 @@ def main():
     test_watch_starts_from_the_sync()
     test_watch_leaves_a_quiet_film_alone()
     test_watch_rules_under_talk_over()
+    test_watch_weighs_evidence()
+    test_watch_goes_by_the_waveform()
+    test_watch_follows_a_skip_by_the_waveform()
+    test_watch_believes_the_waveform_only_while_it_hears()
+    test_watch_hears_empty_stretches()
     test_watch_obeys_play_by_hand()
     test_watch_corrects_drift()
     test_watch_judges_drift_by_the_centre()
@@ -2836,6 +4124,26 @@ def main():
     test_watch_stands_aside()
     test_watch_settings_saved()
     test_watch_failures_reported()
+    test_tracker_keeps_the_film_in_step()
+    test_tracker_leaves_what_is_not_its_own()
+    test_nothing_chases_the_films_own_sound()
+    test_a_slip_leaves_nothing_behind()
+    test_tracker_does_not_follow_a_beat()
+    test_tracker_and_the_film_windows_timing_take_turns()
+    test_tracker_waits_out_a_late_clock()
+    test_tracker_follows_music_only_with_the_dialogue()
+    test_tracker_says_how_it_holds()
+    test_watcher_and_auto_mode_leave_the_film_to_the_tracker()
+    test_tracker_makes_a_resume_exact()
+    test_tracker_confirms_where_a_sync_put_the_film()
+    test_watch_moves_nothing_on_a_displaced_passage()
+    test_sync_goes_by_what_came_after_a_break()
+    test_a_films_own_silence_is_no_break()
+    test_nudge_made_while_a_sync_listens_is_kept()
+    test_a_decision_is_dropped_once_the_film_has_moved()
+    test_auto_mode_finds_a_stream_that_moved_far()
+    test_wide_search_match_that_stands_still_is_refused()
+    test_where_a_recording_broke()
     test_line_thread_safety_and_epoch()
     test_displaced_offset_outlives_own_place_sound()
     test_auto_probe_uses_centre_when_latched()
@@ -2843,6 +4151,13 @@ def main():
     test_stale_workers_and_failed_switch()
     test_line_break_on_sync_and_byhand()
     test_controller_hardening()
+    test_sync_looks_further_than_its_hint()
+    test_sync_tries_the_films_other_soundtracks()
+    test_a_sync_can_be_stopped()
+    test_the_film_is_told_from_the_stream_on_a_mac()
+    test_the_watcher_waits_after_the_trackers_seek()
+    test_auto_mode_names_another_speed()
+    test_the_film_outlives_its_drive()
     print("CONTROLLER TEST PASSED")
 
 
