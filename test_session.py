@@ -678,7 +678,7 @@ _seen = {}
 
 def drain(q):
     """All session messages so far on q (kept, so repeated waits see them)."""
-    seen = _seen.setdefault(id(q), [])
+    seen = _seen.setdefault(q, [])      # (q itself: a new one can get an old one's id)
     while not q.empty():
         kind, *payload = q.get()
         if kind == "session":
