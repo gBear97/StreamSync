@@ -787,7 +787,8 @@ class SyncController:
             gen = self._gen
             path = self.video_path
             player = self.player
-        args = (a, b, path, player, gen, self.placement_offset(), mute)
+            party = self.session if self.session_running() else None
+        args = (a, b, path, player, gen, self.placement_offset(), mute, party)
         threading.Thread(target=self._audio_worker, args=args,
                          daemon=True).start()
         return True
@@ -801,9 +802,13 @@ class SyncController:
         except Exception:
             return True
 
-    def _audio_worker(self, a, b, path, player, gen, offset, mute):
+    def _audio_worker(self, a, b, path, player, gen, offset, mute, party=None):
+        # (`party`: the watch party this sync was started in, if any. A host
+        # places the film for everyone with it - only a party that began
+        # since takes the film away from it)
         stale = lambda: (self._closing or self._gen != gen or self.video_path != path
-                         or self.player is not player or self.session_running())
+                         or self.player is not player
+                         or (self.session_running() and self.session is not party))
         try:
             if stale():
                 return

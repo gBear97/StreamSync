@@ -675,7 +675,45 @@ def test_session_start_mid_listen_wins():
     clock.now += ctl.auto_step(new_state())
     assert len(player.seeks) == n, "auto mode corrected drift under a session"
 
+    # a sync by hand gives way to it in the same way...
+    ctl, stream, player, clock, q = make()
+    run_sync(ctl, ctl.sync, "")
+    player.anchor = (player.pos() - 20.0, clock())
+    n = len(player.seeks)
+    ctl._loopback().on_capture = lambda: setattr(ctl, "session", viewer)
+    run_sync(ctl, ctl.resync, "")
+    assert len(player.seeks) == n, "a sync from before the party moved the film under it"
+
     print("watch party: a session started mid-listen keeps the playhead")
+
+
+def test_sync_in_a_watch_party():
+    """A host places the film for everyone by syncing: Sync and Resync work
+    in a party, for the party they were started in."""
+    ctl, stream, player, clock, q = make()
+    ctl.session = SlowSession(hang=0.0)
+    for start in (ctl.sync, ctl.resync):
+        if player.seeks:
+            player.anchor = (player.pos() - 20.0, clock())
+        n = len(player.seeks)
+        drain(q)
+        run_sync(ctl, start, "")
+        done = [e[1] for e in drain(q) if e[0] == "synced"]
+        assert len(player.seeks) == n + 1 and done and done[0]["trusted"], \
+            f"{start.__name__} did nothing in a watch party"
+
+    # the party ending meanwhile does not undo it; another one starting does
+    player.anchor = (player.pos() - 20.0, clock())
+    n = len(player.seeks)
+    ctl._loopback().on_capture = lambda: setattr(ctl, "session", None)
+    run_sync(ctl, ctl.resync, "")
+    assert len(player.seeks) == n + 1, "leaving the party dropped the sync"
+    ctl.session = SlowSession(hang=0.0)
+    player.anchor = (player.pos() - 20.0, clock())
+    ctl._loopback().on_capture = lambda: setattr(ctl, "session", SlowSession(hang=0.0))
+    run_sync(ctl, ctl.resync, "")
+    assert len(player.seeks) == n + 1, "a sync from the last party moved the film in this one"
+    print("watch party: Sync and Resync place the host's film; a party begun since keeps it")
 
 
 class SlowSession:
@@ -2790,6 +2828,7 @@ def main():
     test_silent_capture_is_a_miss()
     test_viewer_nudge_goes_to_session()
     test_session_start_mid_listen_wins()
+    test_sync_in_a_watch_party()
     test_session_teardown_does_not_block()
     test_fmt_time_carries()
     test_switch_back_loads_the_film()
