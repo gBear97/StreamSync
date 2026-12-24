@@ -141,7 +141,7 @@ class FilmWindow:
                 self.video_win.bind(seq, self._show_video_menu)
             self.video_win.bind("<Motion>", self._on_video_motion)
         # Closing the window hides it; the film (and the sync) carry on.
-        self.video_win.protocol("WM_DELETE_WINDOW", self.video_win.withdraw)
+        self.video_win.protocol("WM_DELETE_WINDOW", self._hide_video_window)
         self.video_win.withdraw()
         # Windows: winfo_id must be real before the player attaches to it
         self.video_win.update_idletasks()
@@ -181,10 +181,11 @@ class FilmWindow:
             self._overlay_at = None
             self.video_win.focus_set()
 
-    def _overlay_moved(self):
-        self._overlay_at = (time.monotonic()
-                            if self._film_fullscreen() and self._film_has_keys()
-                            else None)
+    def _overlay_moved(self, had_keys=None):
+        if had_keys is None:
+            had_keys = self._film_has_keys()
+        if self._film_fullscreen() and had_keys:
+            self._overlay_at = time.monotonic()
 
     def _film_fullscreen(self):
         # What the window shows, not only self.fullscreen: on the Mac the
@@ -199,14 +200,56 @@ class FilmWindow:
             return False
         return w is not None and w.winfo_toplevel() is self.video_win
 
+    def _destroy_osd(self):
+        if self._osd_after is not None:
+            try:
+                self.video_win.after_cancel(self._osd_after)
+            except Exception:
+                pass
+            self._osd_after = None
+        if self._osd_win is not None:
+            try:
+                self._osd_win.destroy()
+            except Exception:
+                pass
+            self._osd_win = None
+
+    def _hide_video_window(self):
+        self._fullscreen_from_window()
+        if self.fullscreen:
+            self._set_fullscreen(False, show=False)
+        if self._osd_win is not None:
+            if self._osd_after is not None:
+                try:
+                    self.video_win.after_cancel(self._osd_after)
+                except Exception:
+                    pass
+                self._osd_after = None
+            try:
+                self._osd_win.withdraw()
+            except Exception:
+                pass
+        self._set_film_cursor("")
+        self.video_win.withdraw()
+
     def _hide_osd(self):
+        self._osd_after = None
+        if self._closing or self._osd_win is None:
+            return
+        had_keys = self._film_has_keys()
         self._osd_win.withdraw()
-        self._overlay_moved()
+        self._overlay_moved(had_keys)
 
     def _on_film_configure(self, event):
         # the toplevel's own, not video_frame's (its events reach this
         # binding too)
-        if event.widget is self.video_win and self._fs_up:
+        if self._closing or event.widget is not self.video_win:
+            return
+        if not self.fullscreen:
+            self._fullscreen_from_window()
+            if self.fullscreen:
+                self._fullscreen_entered()
+        if self._fs_up:
             self.video_win.after_idle(self._place_fs_bar)
 
     # ------------------------------------------- video window mouse controls
@@ -229,7 +272,7 @@ class FilmWindow:
         m.add_cascade(label="Subtitles", menu=self._sub_menu)
         m.add_separator()
         m.add_command(label="Hide video window",
-                      command=self.video_win.withdraw)
+                      command=self._hide_video_window)
         self.video_menu = m
         self._sub_pick = None        # the ticked track, made with each listing
 
@@ -291,6 +334,7 @@ class FilmWindow:
         (libvlc's own marquee cannot be driven from the thread hosting the
         video window - see the note in players.py.)"""
         px = theme.px
+        had_keys = self._film_has_keys()
         if self._osd_win is None:
             self._osd_win = tk.Toplevel(self.video_win)
             # every window of ours is titled "StreamSync...": that is how
@@ -313,7 +357,7 @@ class FilmWindow:
         y = self.video_win.winfo_rooty() + px(24)
         self._osd_win.geometry(f"+{x}+{y}")
         self._osd_win.deiconify()
-        self._overlay_moved()
+        self._overlay_moved(had_keys)
         # a click on it must leave the film the active window, as for the
         # fullscreen bar (see windowctl.no_activate_on_click)
         self._osd_win.update_idletasks()
@@ -378,12 +422,7 @@ class FilmWindow:
         for b, state in zip((self._fs_resync, self._fs_full), states):
             b.config(state=state)
         self._fs_hold, self._fs_xy, self._fs_moved, self._fs_pos = kept
-        if self._osd_win is not None:
-            if self._osd_after is not None:
-                self.video_win.after_cancel(self._osd_after)
-                self._osd_after = None
-            self._osd_win.destroy()
-            self._osd_win = None      # _flash_osd makes it again when needed
+        self._destroy_osd()          # _flash_osd makes it again when needed
 
     # ------------------------------------------------ fullscreen control bar
 
@@ -508,28 +547,31 @@ class FilmWindow:
             return
         win, bar = self.video_win, self.fs_bar
         self._set_film_cursor("")
-        self._place_fs_bar()
         self._fs_up = True
+        self._place_fs_bar()
         self._fs_refresh()
+        had_keys = self._film_has_keys()
         bar.deiconify()
         bar.update_idletasks()
-        self._overlay_moved()
+        self._overlay_moved(had_keys)
         self._fs_hook, self._fs_hwnd = self._no_activate(
             bar, self._fs_hook, self._fs_hwnd)
         self._fs_after = win.after(250, self._fs_tick)
 
     def _place_fs_bar(self):
+        if self._closing or not self._fs_up or self.fs_bar is None:
+            return
         win, bar = self.video_win, self.fs_bar
         bar.update_idletasks()
         # 1100 px at 100% scaling and more as the DPI grows, never narrower
         # than the controls ask for, nor wider than the (fullscreen) film
         scale = self._ui_scale()
         w = max(bar.winfo_reqwidth(),
-                min(round(1100 * scale), win.winfo_width() - 80))
+                min(round(1100 * scale), win.winfo_width() - theme.px(80)))
         w = min(w, win.winfo_width())
         h = bar.winfo_reqheight()
         x = win.winfo_rootx() + (win.winfo_width() - w) // 2
-        y = win.winfo_rooty() + win.winfo_height() - h - 40
+        y = win.winfo_rooty() + win.winfo_height() - h - theme.px(40)
         bar.geometry(f"{w}x{h}+{x}+{y}")
         self._fs_placed = self._film_box()
 
@@ -576,8 +618,11 @@ class FilmWindow:
             self._fs_after = None
         self._fs_up = False
         self._fs_track.cancel_drag()
+        had_keys = self._film_has_keys()
         self.fs_bar.withdraw()
-        self._overlay_moved()
+        self._overlay_moved(had_keys)
+        if not self.fullscreen and self.OVERLAYS_PER_FULLSCREEN:
+            self._destroy_osd()
         # as in VLC, a resting pointer goes with the controls
         self._set_film_cursor("none" if hide_pointer else "")
 
@@ -598,6 +643,7 @@ class FilmWindow:
             t, n, playing = p.time(), p.length(), p.is_playing()
         except Exception:
             return
+        n = n or self._film_length
         self._fs_pos = (t, n)
         play = ("Pause", "pause") if playing else ("Play", "play")
         if self._fs_play.cget("text") != play[0]:
@@ -622,10 +668,13 @@ class FilmWindow:
     def _fs_seek(self, frac):
         # the knob follows the drag; the film moves once, on release
         # (Timeline has deferred this to the next event-loop pass)
-        n = self._fs_pos[1]
-        if not n:
+        if not self._fs_can_seek():
             return          # stopped since the press: nothing to seek in
-        self.player.seek(frac * n)
+        n = self._fs_pos[1]
+        target = frac * n
+        if n > 1:
+            target = min(target, n - 1)
+        self.player.seek(max(0.0, target))
         self._mark_moved()
 
     def _fs_stop_clicked(self):

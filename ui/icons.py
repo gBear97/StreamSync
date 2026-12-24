@@ -124,7 +124,7 @@ def draw(canvas, name, x, y, size, color, width=None, fill=False):
     sw, shapes = _ICONS[name]
     u = size / 24
     if width is None:
-        width = max(1.0, round(sw * u, 2))
+        width = 0 if sw == 0 else max(1.0, round(sw * u, 2))
 
     def at(points):              # 24-unit grid -> flat canvas coordinates
         return [v for px_, py_ in points for v in (x + px_ * u, y + py_ * u)]
@@ -137,8 +137,9 @@ def draw(canvas, name, x, y, size, color, width=None, fill=False):
             items.append(canvas.create_line(at(shape[1]), fill=color, width=width, **style))
         elif kind == "shape":
             filled = shape[2] or fill
+            outline = "" if (width == 0 and filled) else color
             items.append(canvas.create_polygon(
-                at(shape[1]), fill=color if filled else "", outline=color,
+                at(shape[1]), fill=color if filled else "", outline=outline,
                 width=width, joinstyle="round"))
         else:                    # circle
             _, cx, cy, r = shape

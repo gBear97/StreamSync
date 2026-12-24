@@ -36,8 +36,12 @@ class UpdateFlow:
 
     def _init_updates(self):
         self._update_checking = False
+        self._update_checked = False
         self._update_offer = None            # (tag, rel) from the last check that found one
         self._update_running = False
+        self._update_installing = False
+        self._update_seq = 0
+        self._update_lock = threading.Lock()
         self._update_cancel = threading.Event()
         self._update_line = f"StreamSync {__version__}"
 
@@ -51,9 +55,10 @@ class UpdateFlow:
         opens its offer either way: there is no dialog to nag with when
         there is nothing new, and a laptop with no network just shows why
         in Settings."""
-        if self._update_checking:
+        if self._update_checking or self._update_running:
             return                           # one at a time: two would give two offers
         self._update_checking = True
+        self._update_checked = True
         self._update_line = "Checking for updates…"
         self._refresh_update_line()
 
@@ -100,8 +105,13 @@ class UpdateFlow:
         target = self._installed_target()
         if target is None:                   # the offer said so already
             return
-        self._update_running = True
-        self._update_cancel.clear()
+        with self._update_lock:
+            self._update_seq += 1
+            seq = self._update_seq
+            self._update_running = True
+            self._update_installing = False
+            cancel = threading.Event()
+            self._update_cancel = cancel
         if self._update_dialog is not None:
             self._update_dialog.show_progress(0, 0, "")
 
@@ -111,32 +121,44 @@ class UpdateFlow:
             try:
                 # raises UpdateError when no asset fits this machine
                 asset = updater.pick_asset(rel.get("assets", []))
+                if cancel.is_set():
+                    raise UpdateCancelled()
 
                 def progress(done, total):
-                    if self._update_cancel.is_set():
+                    if cancel.is_set():
                         raise UpdateCancelled()
                     pct = done * 100 // total if total else done // (1 << 20)
                     if pct != shown[0]:              # one event per percent (or MB)
                         shown[0] = pct
-                        self.q.put(("update_progress", done, total, asset["name"]))
+                        self.q.put(("update_progress", done, total, asset["name"], seq))
 
                 path = self._download_update(asset, rel, tmp, progress)
-                if self._update_cancel.is_set():
-                    raise UpdateCancelled()
-                self.q.put(("update_installing",))   # Cancel is disabled from here
-                self.q.put(("update_step", self._verified_text()))
-                self._install_update(path, target, say=lambda t: self.q.put(("update_step", t)))
-                self.q.put(("update_ready",))
+                with self._update_lock:
+                    if cancel.is_set() or seq != self._update_seq:
+                        raise UpdateCancelled()
+                    self._update_installing = True
+                self.q.put(("update_installing", seq))   # Cancel is disabled from here
+                self.q.put(("update_step", self._verified_text(), seq))
+                self._install_update(
+                    path, target, say=lambda t: self.q.put(("update_step", t, seq)))
+                self.q.put(("update_ready", seq))
             except UpdateCancelled:
                 shutil.rmtree(tmp, ignore_errors=True)
-                self.q.put(("update_cancelled",))
+                self.q.put(("update_cancelled", seq))
             except Exception as e:
                 # Bound now: Python deletes `e` when this block ends, and the
                 # dialog runs later - it used to die with a NameError instead
                 # of saying why the update failed.
                 why = str(e)
                 shutil.rmtree(tmp, ignore_errors=True)
-                self.q.put(("update_failed", why))
+                with self._update_lock:
+                    was_installing = self._update_installing and seq == self._update_seq
+                    if was_installing:
+                        self._update_installing = False
+                if cancel.is_set() and not was_installing:
+                    self.q.put(("update_cancelled", seq))
+                else:
+                    self.q.put(("update_failed", why, seq))
 
         # On success tmp stays: Windows' installer runs from it after we
         # quit, and the Mac's install removes its own disk image. The new
@@ -153,7 +175,21 @@ class UpdateFlow:
         return "Checked against the release's signed checksums. Installing..."
 
     def _cancel_update(self):
-        self._update_cancel.set()
+        with self._update_lock:
+            if self._update_installing:
+                return
+            self._update_cancel.set()
+            if not self._update_running:
+                return
+            self._update_seq += 1
+            self._update_running = False
+        if self._update_dialog is not None:
+            self._update_dialog.close()
+
+    def _close_for_update(self):
+        with self._update_lock:
+            self._update_installing = False
+        self._on_close()
 
     # --- the release pages ----------------------------------------------------
 
@@ -170,6 +206,7 @@ class UpdateFlow:
 
     def _on_update(self, tag, rel):
         self._update_checking = False
+        self._update_checked = True
         self._update_offer = (tag, rel)
         self._update_line = f"StreamSync {tag.lstrip('vV')} is available."
         self._refresh_update_line()
@@ -178,41 +215,61 @@ class UpdateFlow:
 
     def _on_update_none(self, version):
         self._update_checking = False
+        self._update_checked = True
         self._update_offer = None
         self._update_line = f"StreamSync {version} is up to date."
         self._refresh_update_line()
 
     def _on_update_err(self, text):
         self._update_checking = False
+        self._update_checked = True
+        self._update_offer = None
         self._update_line = f"Couldn't check for updates: {text}"
         self._refresh_update_line()
 
-    def _on_update_progress(self, done, total, name):
+    def _on_update_progress(self, done, total, name, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
         if self._update_dialog is not None:
             self._update_dialog.show_progress(done, total, name)
 
-    def _on_update_step(self, text):
+    def _on_update_step(self, text, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
         if self._update_dialog is not None:
             self._update_dialog.show_step(text)
 
-    def _on_update_installing(self):
+    def _on_update_installing(self, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
+        self._update_installing = True
         if self._update_dialog is not None:
             self._update_dialog.set_installing()
 
-    def _on_update_ready(self):
+    def _on_update_ready(self, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
         # The normal close: settings saved, the session's goodbye, the
         # engine stopped. main() then ends the process at once, so neither
         # the Mac's swap helper nor the Windows installer waits on libvlc.
-        self._on_close()
+        self._close_for_update()
 
-    def _on_update_failed(self, why):
-        self._update_running = False
+    def _on_update_failed(self, why, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
+        with self._update_lock:
+            self._update_installing = False
+            self._update_running = False
         if self._update_dialog is None and self._update_offer is not None:
             self._open_update_dialog(*self._update_offer)
         if self._update_dialog is not None:
             self._update_dialog.show_failed(why)
 
-    def _on_update_cancelled(self):
-        self._update_running = False
+    def _on_update_cancelled(self, seq=None):
+        if seq is not None and seq != self._update_seq:
+            return
+        with self._update_lock:
+            self._update_installing = False
+            self._update_running = False
         if self._update_dialog is not None:
             self._update_dialog.close()

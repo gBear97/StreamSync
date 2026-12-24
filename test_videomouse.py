@@ -31,6 +31,7 @@ nothing here can load a film or save ~/.streamsync.json.
 import ctypes
 import os
 import queue
+import shutil
 import sys
 import tempfile
 import time
@@ -616,6 +617,16 @@ def fs_bar(root, a):
     tr.event_generate("<ButtonRelease-1>", x=x0 + span * 3 // 4, y=10)
     pump(root)
     assert len(e.seeks) == 2 and abs(e.seeks[1] - 5062.5) < 20, e.seeks
+    # dragging to the far right edge clamps to n - 1 rather than EOF
+    a._fs_seek(1.0)
+    assert e.seeks[-1] == 6749.0, e.seeks[-1]
+    e.seeks.pop()
+    # _fs_refresh falls back to _film_length when player.length() is None
+    saved_n, e.n, a._film_length = e.n, None, 5400.0
+    a._fs_refresh()
+    assert a._fs_pos == (754.4, 5400.0) and a._fs_len.cget("text") == "1:30:00", a._fs_pos
+    e.n, a._film_length = saved_n, None
+    a._fs_refresh()
     print("timeline: a click seeks there; a drag shows its time and seeks "
           "once, on release")
 
@@ -961,6 +972,30 @@ def left_behind_the_back(root, a):
     have = {"w": win}
     a.root.focus_get = lambda: have["w"]
     try:
+        # focus shift during overlay transition or a second overlay transition
+        # while focus is already on root must not clobber pending focus recovery
+        a._set_fullscreen(True)
+        pump(root, 0.2)
+        assert bar_up(root, a)
+        a._overlay_at = time.monotonic()
+        have["w"] = a.root
+        a._flash_osd("Volume 50%", ms=5000)
+        assert a._overlay_at is not None, "second overlay transition clobbered _overlay_at"
+        a._hide_osd()
+        assert a._overlay_at is not None, "_hide_osd clobbered still-fresh _overlay_at"
+        a._set_fullscreen(False)
+        pump(root, 0.2)
+        have["w"] = win
+
+        # green button entering fullscreen behind app's back: <Configure> syncs it
+        win.attributes("-fullscreen", 1)
+        assert not a.fullscreen
+        a._on_film_configure(types.SimpleNamespace(widget=win))
+        assert a.fullscreen, "_on_film_configure did not detect green-button fullscreen"
+        assert bar_up(root, a)
+        a._set_fullscreen(False)
+        pump(root, 0.2)
+
         # the bar up: the window leaves, and the OSD flashes over it
         # before the bar's next tick
         a._set_fullscreen(True)
@@ -1072,8 +1107,9 @@ def bar_follows_film(root, a):
         a.FS_BAR_IDLE = idle
     assert shown(a)
     assert win.winfo_rooty() == top + 28, (top, win.winfo_geometry())
+    from ui import theme
     bottom = bar.winfo_rooty() + bar.winfo_height()
-    want = win.winfo_rooty() + win.winfo_height() - 40
+    want = win.winfo_rooty() + win.winfo_height() - theme.px(40)
     assert abs(bottom - want) <= 1, (bottom, want)
     a._set_fullscreen(False)
     win.geometry("960x540+40+40")
@@ -1289,8 +1325,9 @@ def overlays_per_fullscreen(root, a):
         assert a._fs_status.cget("text") == "Synced (test)", a._fs_status.cget("text")
         assert [b.cget("state") for b in (a._fs_resync, a._fs_full)] == ["disabled"] * 2
         assert a._fs_hold
-        a._flash_osd("Volume 55%", ms=10)       # made again where it is needed
+        a._flash_osd("Volume 55%", ms=10000)    # made again where it is needed
         assert a._osd_win is not None and a._osd_win.winfo_exists()
+        fs_osd = a._osd_win
     finally:
         a._fs_hold = False
         for b in (a._fs_resync, a._fs_full):
@@ -1298,73 +1335,94 @@ def overlays_per_fullscreen(root, a):
         a._fs_status.config(text="")
         a._set_fullscreen(False)
         pump(root, 0.2)
+    if a.OVERLAYS_PER_FULLSCREEN:
+        assert a._osd_win is None and a._osd_after is None
+        assert not fs_osd.winfo_exists()
     print("overlays " + ("made again on each fullscreen, the bar's state carried over"
                          if a.OVERLAYS_PER_FULLSCREEN else "kept across fullscreen"))
+
+
+def hide_fullscreen_video_window(root, a):
+    """Hiding video_win while fullscreen exits fullscreen, hides OSD, resets
+    cursor, and withdraws video_win."""
+    win = a.video_win
+    a._set_fullscreen(True)
+    move(root, a, 88, 30)
+    assert bar_up(root, a)
+    a._flash_osd("Volume 70%", ms=10000)
+    a._set_film_cursor("none")
+    a._hide_video_window()
+    pump(root, 0.2)
+    assert not a.fullscreen, "hiding fullscreen video_win left fullscreen True"
+    assert win.state() == "withdrawn", win.state()
+    assert win.cget("cursor") == "" and a.video_frame.cget("cursor") == ""
+    assert a._osd_win is None or a._osd_win.state() == "withdrawn"
+    win.deiconify()
+    pump(root, 0.1)
+    print("hiding fullscreen video_win exits fullscreen, hides OSD, resets cursor")
 
 
 def main():
     # what the shell logs goes to a log of the test's own, not the user's
     import diagnostics
-    work = tempfile.mkdtemp()
-    diagnostics.LOG_DIR = work
-    diagnostics.LOG_FILE = os.path.join(work, "streamsync.log")
-    wheel_steps()
-    if sys.platform == "win32":
-        from ui import platform_win as platform
-    elif sys.platform == "darwin":
-        from ui import platform_mac as platform
-        # the window's own fullscreen is stubbed (see stub_mac_fullscreen):
-        # no animation to wait out before a request counts as taken
-        platform.FULLSCREEN_RETRY = 0.02
-    else:
-        print(f"SKIPPED: the film window on Windows and the Mac, this is "
-              f"{sys.platform}")
-        return
-    windows = sys.platform == "win32"
-    import tkinter as tk
-
-    root = tk.Tk()
-    root.withdraw()
-    # an exception in any Tk callback fails the test, not just a log line
-    errors = []
-    root.report_callback_exception = (
-        lambda *exc: errors.append("".join(traceback.format_exception(*exc))))
+    work = tempfile.mkdtemp(prefix="streamsync-videomouse-")
     try:
-        a = make_app(root, platform)
-        mouse_controls(root, a)
-        # The bar's checks need a window big enough for the whole bar, over
-        # much of the screen - and the real pointer must not rest on it:
-        # Windows sends a move at the pointer whenever a window appears or
-        # vanishes under it, which would mix with the checks' own moves.
-        # (A test does not move the Mac's pointer; there the checks put
-        # their moves where the real pointer is not, as on Windows.)
-        if windows:
-            pt = wintypes.POINT()
-            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
-            ctypes.windll.user32.SetCursorPos(0, 0)  # the window is at +40+40
+        diagnostics.LOG_DIR = work
+        diagnostics.LOG_FILE = os.path.join(work, "streamsync.log")
+        wheel_steps()
+        if sys.platform == "win32":
+            from ui import platform_win as platform
+        elif sys.platform == "darwin":
+            from ui import platform_mac as platform
+            # the window's own fullscreen is stubbed (see stub_mac_fullscreen):
+            # no animation to wait out before a request counts as taken
+            platform.FULLSCREEN_RETRY = 0.02
+        else:
+            print(f"SKIPPED: the film window on Windows and the Mac, this is "
+                  f"{sys.platform}")
+            return
+        windows = sys.platform == "win32"
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        # an exception in any Tk callback fails the test, not just a log line
+        errors = []
+        root.report_callback_exception = (
+            lambda *exc: errors.append("".join(traceback.format_exception(*exc))))
         try:
-            fs_bar(root, a)
+            a = make_app(root, platform)
+            mouse_controls(root, a)
             if windows:
-                no_activate(root, a)
-            keys(root, a)
-            overlays_per_fullscreen(root, a)
-            if not windows:
-                film_keeps_keys(root, a)
-                left_behind_the_back(root, a)
-            frame_steps(root, a)
-            bar_follows_film(root, a)
-            external_fullscreen(root, a)
+                pt = wintypes.POINT()
+                ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+                ctypes.windll.user32.SetCursorPos(0, 0)  # the window is at +40+40
+            try:
+                fs_bar(root, a)
+                if windows:
+                    no_activate(root, a)
+                keys(root, a)
+                overlays_per_fullscreen(root, a)
+                hide_fullscreen_video_window(root, a)
+                if not windows:
+                    film_keeps_keys(root, a)
+                    left_behind_the_back(root, a)
+                frame_steps(root, a)
+                bar_follows_film(root, a)
+                external_fullscreen(root, a)
+            finally:
+                if windows:
+                    ctypes.windll.user32.SetCursorPos(pt.x, pt.y)
+            sync_args(root)
+            if windows:
+                monitors(root)
+                vout_hits(root, a)
+            pump(root, 0.2)
+            assert not errors, "\n".join(errors)
         finally:
-            if windows:
-                ctypes.windll.user32.SetCursorPos(pt.x, pt.y)
-        sync_args(root)
-        if windows:
-            monitors(root)
-            vout_hits(root, a)
-        pump(root, 0.2)
-        assert not errors, "\n".join(errors)
+            root.destroy()
     finally:
-        root.destroy()
+        shutil.rmtree(work, ignore_errors=True)
     print("VIDEOMOUSE TEST PASSED")
 
 

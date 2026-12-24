@@ -1,11 +1,11 @@
-"""Live check of macwindowctl: spawn a real GUI app, find, hide, reactivate.
+"""Tests for macwindowctl.py.
 
-The helper is this interpreter copied into a throwaway .app bundle so
-System Events sees a unique app name — framework Python re-execs the
-Python.app binary inside the framework, so anything spawned from
-sys.executable registers as "Python" and would collide with any other
-Tk app the user has open. System Events queries need Automation
-permission (one-time macOS prompt); if denied, this aborts with a hint.
+Default run executes cross-platform unit tests (stubbing subprocess.run so
+they run on macOS, Linux, and Windows with no Automation prompt). Pass
+--live on macOS to run the live System Events helper-app verification:
+
+    python test_macwindowctl.py          # cross-platform unit tests
+    python test_macwindowctl.py --live   # live macOS System Events test
 """
 
 import os
@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 APP = "MacWinCtlTest-4407"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,6 +36,101 @@ r.title("MacWinCtlTest helper")
 r.geometry("200x100+50+50")
 r.mainloop()
 """
+
+
+def run_unit_tests():
+    import macwindowctl
+
+    # _q() escapes backslashes and double quotes
+    assert macwindowctl._q("Google Chrome") == "Google Chrome"
+    assert macwindowctl._q('Foo "Bar" \\ Baz') == 'Foo \\"Bar\\" \\\\ Baz'
+
+    saved_run = subprocess.run
+    saved_ok = macwindowctl._automation_ok
+    calls = []
+    responses = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        if responses:
+            rc, out, err = responses.pop(0)
+        else:
+            rc, out, err = 0, "", ""
+        return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+    try:
+        subprocess.run = fake_run
+
+        # First call gets FIRST_TIMEOUT (30 s); a failure keeps it at 30 s
+        macwindowctl._automation_ok = False
+        responses.append((1, "", "Not authorized to send Apple events"))
+        try:
+            macwindowctl.list_gui_apps()
+            raise AssertionError("expected RuntimeError on non-zero returncode")
+        except RuntimeError as e:
+            assert "Not authorized" in str(e), str(e)
+        assert calls[-1][0][0] == "/usr/bin/osascript", calls[-1][0]
+        assert calls[-1][1]["timeout"] == 30.0, calls[-1][1]
+        assert macwindowctl._automation_ok is False
+
+        # First successful call uses 30 s and switches subsequent calls to 6 s;
+        # list_gui_apps joins with linefeed and preserves commas in app names
+        responses.append((0, "Acme, Inc.\nGoogle Chrome\n\nSafari\n", ""))
+        apps = macwindowctl.list_gui_apps()
+        assert apps == ["Acme, Inc.", "Google Chrome", "Safari"], apps
+        assert calls[-1][0][0] == "/usr/bin/osascript"
+        assert calls[-1][1]["timeout"] == 30.0
+        assert "linefeed" in calls[-1][0][2]
+        assert "every application process" in calls[-1][0][2]
+        assert macwindowctl._automation_ok is True
+
+        # Subsequent calls default to 6 s
+        responses.append((0, "Google Chrome\n", ""))
+        assert macwindowctl.frontmost_app() == "Google Chrome"
+        assert calls[-1][0][0] == "/usr/bin/osascript"
+        assert calls[-1][1]["timeout"] == 6.0
+        assert "frontmost is true" in calls[-1][0][2]
+
+        # Explicit timeout override is honored
+        responses.append((0, "ok\n", ""))
+        assert macwindowctl._osascript("return 1", timeout=15.0) == "ok"
+        assert calls[-1][1]["timeout"] == 15.0
+
+        # hide_app escapes quotes and uses /usr/bin/osascript
+        macwindowctl.hide_app('App "One"')
+        assert calls[-1][0][0] == "/usr/bin/osascript"
+        assert 'application process "App \\"One\\""' in calls[-1][0][2]
+        assert "to false" in calls[-1][0][2]
+
+        # activate_app sets visible and frontmost to true
+        macwindowctl.activate_app("Acme, Inc.")
+        assert calls[-1][0][0] == "/usr/bin/osascript"
+        assert 'application process "Acme, Inc."' in calls[-1][0][2]
+        assert "set visible to true" in calls[-1][0][2]
+        assert "set frontmost to true" in calls[-1][0][2]
+
+        # activate_pid targets unix id
+        macwindowctl.activate_pid(4321)
+        assert calls[-1][0][0] == "/usr/bin/osascript"
+        assert "unix id is 4321" in calls[-1][0][2]
+
+        # activate_self delegates to activate_pid(os.getpid())
+        macwindowctl.activate_self()
+        assert f"unix id is {os.getpid()}" in calls[-1][0][2]
+
+        # Empty stderr fallback message on failure
+        responses.append((1, "", ""))
+        try:
+            macwindowctl.frontmost_app()
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as e:
+            assert str(e) == "osascript failed"
+    finally:
+        subprocess.run = saved_run
+        macwindowctl._automation_ok = saved_ok
+
+    print("macwindowctl unit tests: /usr/bin/osascript, 30 s -> 6 s timeout, "
+          "linefeed list_gui_apps with commas, frontmost/hide/activate OK")
 
 
 def check_permission(macwindowctl):
@@ -75,7 +171,7 @@ def make_helper_app(tmp):
     # (exit -9, nothing on stderr). An ad-hoc signature over the throwaway
     # bundle replaces it. Not checked: an interpreter that was never
     # signed that way runs as it is, and one that still cannot run is
-    # reported by name in main().
+    # reported by name in run_live_test().
     subprocess.run(["codesign", "--force", "--sign", "-", bundle],
                    capture_output=True)
     return helper
@@ -90,9 +186,9 @@ def wait_for(what, cond, timeout=10):
     raise AssertionError(what)
 
 
-def main():
+def run_live_test():
     if sys.platform != "darwin":
-        print(f"SKIPPED: macwindowctl is macOS-only, this is {sys.platform} "
+        print(f"SKIPPED live test: macwindowctl is macOS-only, this is {sys.platform} "
               "(use test_windowctl.py on Windows)")
         return
     import macwindowctl
@@ -129,12 +225,6 @@ def main():
                  lambda: registered(proc.pid), timeout=15)
         assert APP in macwindowctl.list_gui_apps(), \
             "helper missing from list_gui_apps()"
-        # A hide sent while the app is still activating gets cancelled by
-        # the launch activation, so wait until the window has taken focus.
-        # It does not always take it: on macOS 27 a helper spawned from
-        # behind another app stayed behind it (frontmost still false 4 s
-        # after launch). Then there is no launch activation left to wait
-        # for, so bring the helper forward instead.
         try:
             wait_for("helper window did not take focus by itself",
                      lambda: prop(proc.pid, "frontmost") == "true", timeout=4)
@@ -165,12 +255,22 @@ def main():
 
         print("helper found in list_gui_apps; hide_app, activate_app "
               "and activate_self all verified")
-        print("MACWINDOWCTL TEST PASSED")
     finally:
         if proc is not None:
             proc.terminate()
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def main():
+    run_unit_tests()
+    if "--live" in sys.argv:
+        run_live_test()
+    print("MACWINDOWCTL TEST PASSED")
 
 
 if __name__ == "__main__":

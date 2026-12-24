@@ -35,6 +35,13 @@ def fmt_clock(s):
 def ellipsize(text, font, width_px):
     """`text`, cut to fit `width_px` screen px in `font` with an ellipsis.
     Needs a Tk root: the font is measured at call time."""
+    root = getattr(tk, "_default_root", None)
+    if root is not None:
+        tk_call = root.tk.call
+        try:
+            return _cut(text, lambda t: int(tk_call("font", "measure", font, t)), width_px)
+        except tk.TclError:
+            pass
     f = tkfont.Font(font=font)
     return _cut(text, f.measure, width_px)
 
@@ -583,8 +590,8 @@ class Check(_Toggle):
     BOX = 16                     # design px
     _OWN = _Toggle._OWN + ("text", "sub")
 
-    def __init__(self, master, text, variable, *, command=None, sub=None, **kw):
-        self._text, self._sub = text, sub
+    def __init__(self, master, text, variable, *, command=None, sub=None, wrap=None, **kw):
+        self._text, self._sub, self._wrap = text, sub, wrap
         super().__init__(master, variable, 1, 1, command=command,
                          cursor=kw.pop("cursor", "hand2"), **kw)
         self._fit()
@@ -595,14 +602,41 @@ class Check(_Toggle):
         else:
             self._redraw()
 
+    def _sub_wrap_px(self):
+        if self._wrap is None:
+            return 0
+        return max(1, theme.px(self._wrap) - theme.px(self.BOX) - theme.px(10) - 1)
+
     def _fit(self):
         main, small = theme.font(14), theme.font(12)
         box = theme.px(self.BOX)
-        text_w = max(self._measure(self._text, main), self._measure(self._sub, small))
+        gap = theme.px(10)
+        main_w = self._measure(self._text, main)
         h = self._linespace(main)
+        wrap_px = self._sub_wrap_px()
         if self._sub:
-            h += theme.px(1) + self._linespace(small)
-        tk.Canvas.configure(self, width=box + theme.px(10) + text_w + 1, height=max(box, h))
+            if wrap_px > 0:
+                item = self.create_text(0, 0, text=self._sub, anchor="nw",
+                                        font=small, width=wrap_px)
+                bb = self.bbox(item)
+                self.delete(item)
+                if bb is not None:
+                    sub_w = bb[2] - bb[0]
+                    sub_h = bb[3] - bb[1]
+                else:
+                    sub_w = min(self._measure(self._sub, small), wrap_px)
+                    sub_h = self._linespace(small)
+                text_w = max(main_w, sub_w)
+                h += theme.px(1) + max(self._linespace(small), sub_h)
+            else:
+                text_w = max(main_w, self._measure(self._sub, small))
+                h += theme.px(1) + self._linespace(small)
+        else:
+            text_w = main_w
+        total_w = box + gap + text_w + 1
+        if wrap_px > 0:
+            total_w = min(total_w, theme.px(self._wrap))
+        tk.Canvas.configure(self, width=max(box, total_w), height=max(box, h))
         self._redraw()
 
     def _box_colours(self):
@@ -646,9 +680,11 @@ class Check(_Toggle):
         fg = theme.TEXT if self._enabled() else theme.DISABLED_FG
         if self._sub:
             self.create_text(x, 0, text=self._text, anchor="nw", font=main, fill=fg)
+            sub_kw = {"width": self._sub_wrap_px()} if self._wrap is not None else {}
             self.create_text(x, line + theme.px(1), text=self._sub, anchor="nw",
                              font=theme.font(12),
-                             fill=theme.MUTED if self._enabled() else theme.DISABLED_FG)
+                             fill=theme.MUTED if self._enabled() else theme.DISABLED_FG,
+                             **sub_kw)
         else:
             self.create_text(x, h // 2, text=self._text, anchor="w", font=main, fill=fg)
 
@@ -657,9 +693,10 @@ class Radio(Check):
     """One choice of several sharing a variable: sets it to `value`. A click
     on the choice already made changes nothing and runs no command."""
 
-    def __init__(self, master, text, variable, value, *, command=None, sub=None, **kw):
+    def __init__(self, master, text, variable, value, *, command=None, sub=None, wrap=None,
+                 **kw):
         self._value = value
-        super().__init__(master, text, variable, command=command, sub=sub, **kw)
+        super().__init__(master, text, variable, command=command, sub=sub, wrap=wrap, **kw)
 
     def _on(self):
         try:
@@ -884,6 +921,7 @@ class Select(_Control):
         self._var, self._values = variable, list(values)
         self._label_for = label_for
         self._menu = None
+        self._menu_idx = None
         # a small width of its own, like Timeline's: fill="x" gives it the rest
         super().__init__(master, theme.px(width or 160), theme.px(height), command=command,
                          cursor=kw.pop("cursor", "hand2"), **kw)
@@ -917,10 +955,20 @@ class Select(_Control):
             return
         if self._menu is None:
             self._menu = tk.Menu(self, tearoff=0)
+            self._menu_idx = tk.IntVar(self, value=-1)
         m = self._menu
         m.delete(0, "end")
-        for value in self._values:
-            m.add_radiobutton(label=self._label(value), value=value, variable=self._var,
+        try:
+            cur = self._var.get()
+        except (tk.TclError, ValueError):
+            cur = None
+        try:
+            selected = self._values.index(cur)
+        except ValueError:
+            selected = -1
+        self._menu_idx.set(selected)
+        for i, value in enumerate(self._values):
+            m.add_radiobutton(label=self._label(value), value=i, variable=self._menu_idx,
                               command=lambda v=value: self.choose(v))
         try:
             m.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
@@ -1113,14 +1161,20 @@ class IconTile(_Drawn):
                  **kw):
         self._icon, self._radius, self._fg, self._tile = icon, theme.px(radius), fg, bg
         self._command = command
+        self._pressed = False
         super().__init__(master, theme.px(size), theme.px(size), **kw)
         if command is not None:
+            self.bind("<ButtonPress-1>", self._press)
             self.bind("<ButtonRelease-1>", self._click)
         self._redraw()
 
+    def _press(self, _event):
+        self._pressed = True
+
     def _click(self, event):
+        was, self._pressed = self._pressed, False
         w, h = self._wh()
-        if 0 <= event.x < w and 0 <= event.y < h:
+        if was and 0 <= event.x < w and 0 <= event.y < h:
             _later(self, self._command)
 
     def _draw(self):
