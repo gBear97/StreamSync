@@ -191,6 +191,62 @@ def decoded_film():
         shutil.rmtree(d, ignore_errors=True)
 
 
+def flat_and_edge_cases():
+    # A15: consecutive black or dark dithered frames yield change == 0.0 and no fake cuts
+    black = np.zeros((60, 18, 32), np.uint8)
+    c_black = pt.change(pt.normalize(black))
+    times = np.arange(len(black)) / 24.0
+    check("black frames have zero change", np.all(c_black == 0.0), f"max {c_black.max():.3f}")
+    check("black frames produce zero cuts", len(pt.cuts(times[1:], c_black)) == 0)
+
+    dither = RNG.integers(0, 3, (60, 18, 32), dtype=np.uint8)
+    c_dither = pt.change(pt.normalize(dither))
+    check("dark dither frames have zero change", np.all(c_dither == 0.0), f"max {c_dither.max():.3f}")
+    check("dark dither produces zero cuts", len(pt.cuts(times[1:], c_dither)) == 0)
+
+    # Real transitions into and out of black still count as cuts
+    shot_a = texture(18, 32).astype(np.uint8)
+    shot_b = texture(18, 32).astype(np.uint8)
+    seq = np.concatenate([
+        np.repeat(shot_a[None], 15, axis=0),
+        np.zeros((20, 18, 32), np.uint8),
+        np.repeat(shot_b[None], 15, axis=0),
+    ])
+    seq_t = np.arange(len(seq)) / 24.0
+    found = pt.cuts(seq_t[1:], pt.change(pt.normalize(seq)), threshold=pt.CLEAR_CUT)
+    check("cut into and out of black detected cleanly", len(found) == 2, f"{found}")
+
+    # Empty inputs to normalize() must not raise ValueError on reshape
+    e_arr = pt.normalize(np.zeros((0, 90, 160), np.uint8))
+    e_lst = pt.normalize([])
+    check("normalize empty ndarray returns (0, 0) float32",
+          e_arr.shape == (0, 0) and e_arr.dtype == np.float32, f"{e_arr.shape} {e_arr.dtype}")
+    check("normalize empty list returns (0, 0) float32",
+          e_lst.shape == (0, 0) and e_lst.dtype == np.float32, f"{e_lst.shape} {e_lst.dtype}")
+    check("change on empty normalized array returns empty", len(pt.change(e_arr)) == 0)
+
+    # Empty / too-short inputs to film_lead return None instead of raising ValueError
+    empty = np.zeros((0, 18 * 32), np.float32)
+    one = pt.normalize(shot_a[None])
+    check("film_lead guards empty norm", pt.film_lead([], empty, [], [0.0, 0.1], np.repeat(one, 2, axis=0)) is None)
+    check("film_lead guards <2 ref frames", pt.film_lead([0.0], one, [0.0], [0.0], one) is None)
+
+    # decode_frames checks count AFTER filtering negative PTS
+    real_run = pt.subprocess.run
+    raw_frames = np.zeros((3, 18, 32), np.uint8).tobytes()
+    stderr = b"pts_time:-0.05\npts_time:-0.01\npts_time:0.00\n"
+    pt.subprocess.run = lambda *a, **kw: type("R", (), {"stdout": raw_frames, "stderr": stderr})()
+    try:
+        try:
+            pt.decode_frames("unused.mkv", 10.0, 1.0, (32, 18))
+            raise AssertionError("decode_frames accepted <2 frames after PTS filtering")
+        except RuntimeError:
+            pass
+    finally:
+        pt.subprocess.run = real_run
+    check("decode_frames rejects <2 frames after negative PTS filter", True)
+
+
 def main():
     channel_keys()
     stream_cuts()
@@ -198,6 +254,7 @@ def main():
     bands()
     film_window()
     decoded_film()
+    flat_and_edge_cases()
     print("PICTURE TIMING TEST PASSED")
 
 

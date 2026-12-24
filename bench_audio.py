@@ -137,9 +137,11 @@ def decode_pcm(path, sr=SIM_SR):
     out = subprocess.run(
         [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-nostats",
          "-i", path, "-vn", "-sn", "-ac", "1", "-ar", str(sr),
-         "-f", "f32le", "-"], capture_output=True)
-    x = np.frombuffer(out.stdout, dtype=np.float32)
-    if x.size == 0:
+         "-af", "aresample=async=1:first_pts=0", "-f", "f32le", "-"],
+        capture_output=True)
+    raw = out.stdout
+    x = np.frombuffer(raw[:len(raw) // 4 * 4], dtype=np.float32)
+    if out.returncode != 0 or x.size == 0:
         raise SystemExit(f"could not decode audio from {path}")
     return x
 
@@ -678,6 +680,8 @@ def main():
     if "libopus" not in encoders:
         print("ffmpeg has no libopus - dropping Opus stream settings")
         args.codecs = [c for c in args.codecs if c[0] != "opus"]
+        if not args.codecs:
+            raise SystemExit("no usable codecs left (ffmpeg has no libopus; pass e.g. --codecs aac:128)")
 
     specs = ([(f[0], f[1] if len(f) > 1 else None) for f in args.film]
              if args.film else default_films(args.cache))
