@@ -19,6 +19,8 @@ SW_MINIMIZE = 6
 SW_RESTORE = 9
 
 GWL_STYLE = -16
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
 GWLP_WNDPROC = -4
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_MAXIMIZE = 0x01000000
@@ -30,6 +32,9 @@ SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
+# the frame of a window that cannot be resized, as the main window's: a title
+# bar with a close and a minimize button
+FIXED_FRAME = 0x00CA0000     # WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 MONITOR_DEFAULTTONEAREST = 2
 WM_MOUSEACTIVATE = 0x0021
 MA_NOACTIVATE = 3
@@ -70,6 +75,14 @@ def _proto(name, restype, *argtypes, dll=user32):
     return ctypes.WINFUNCTYPE(restype, *argtypes)((name, dll))
 
 
+def _optional(name, restype, *argtypes):
+    """_proto for a call Windows 8 and older do not have: None there."""
+    try:
+        return _proto(name, restype, *argtypes)
+    except AttributeError:
+        return None
+
+
 _MonitorFromWindow = _proto("MonitorFromWindow", wintypes.HMONITOR,
                             wintypes.HWND, wintypes.DWORD)
 _GetMonitorInfoW = _proto("GetMonitorInfoW", wintypes.BOOL,
@@ -103,6 +116,13 @@ _ClientToScreen = _proto("ClientToScreen", wintypes.BOOL, wintypes.HWND,
                          ctypes.POINTER(wintypes.POINT))
 _GetWindowRect = _proto("GetWindowRect", wintypes.BOOL, wintypes.HWND,
                         ctypes.POINTER(wintypes.RECT))
+_GetDpiForWindow = _optional("GetDpiForWindow", wintypes.UINT, wintypes.HWND)
+_AdjustWindowRectExForDpi = _optional(
+    "AdjustWindowRectExForDpi", wintypes.BOOL, ctypes.POINTER(wintypes.RECT),
+    wintypes.DWORD, wintypes.BOOL, wintypes.DWORD, wintypes.UINT)
+_AdjustWindowRectEx = _proto(
+    "AdjustWindowRectEx", wintypes.BOOL, ctypes.POINTER(wintypes.RECT),
+    wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
 _SetWindowPos = _proto("SetWindowPos", wintypes.BOOL, wintypes.HWND,
                        wintypes.HWND, ctypes.c_int, ctypes.c_int,
                        ctypes.c_int, ctypes.c_int, wintypes.UINT)
@@ -137,17 +157,63 @@ except (AttributeError, OSError):
     _DwmGetWindowAttribute = None
 
 
-def monitor_rect(hwnd):
-    """(x, y, w, h) of the monitor this window is on (the nearest one if
-    it is off-screen), or None if Win32 cannot report it."""
+def _monitor_info(hwnd):
     hmon = _MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
     if not hmon:
         return None
     mi = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
     if not _GetMonitorInfoW(hmon, ctypes.byref(mi)):
         return None
+    return mi
+
+
+def monitor_rect(hwnd):
+    """(x, y, w, h) of the monitor this window is on (the nearest one if
+    it is off-screen), or None if Win32 cannot report it."""
+    mi = _monitor_info(hwnd)
+    if mi is None:
+        return None
     r = mi.rcMonitor
     return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def work_area(hwnd):
+    """monitor_rect() without the taskbar: where a window can be seen whole."""
+    mi = _monitor_info(hwnd)
+    if mi is None:
+        return None
+    r = mi.rcWork
+    return (r.left, r.top, r.right - r.left, r.bottom - r.top)
+
+
+def room_inside(hwnd):
+    """(w, h): the largest the inside of a fixed-size window can be for all
+    of it, frame and title bar too, to fit the work area of the monitor
+    `hwnd` is on. None if Win32 cannot say."""
+    area = work_area(hwnd)
+    if area is None or area[2] <= 0 or area[3] <= 0:
+        return None
+    frame = wintypes.RECT(0, 0, 0, 0)
+    dpi = _GetDpiForWindow(hwnd) if _GetDpiForWindow else 0
+    if dpi and _AdjustWindowRectExForDpi:
+        ok = _AdjustWindowRectExForDpi(ctypes.byref(frame), FIXED_FRAME, False, 0, dpi)
+    else:
+        ok = _AdjustWindowRectEx(ctypes.byref(frame), FIXED_FRAME, False, 0)
+    if not ok:
+        return None
+    return (area[2] - (frame.right - frame.left), area[3] - (frame.bottom - frame.top))
+
+
+def into_work_area(hwnd):
+    """(x, y) to move a window to so that all of it is clear of the
+    taskbar and on the screen, or None if it is already, or cannot be
+    read. One too tall or too wide keeps its top left corner in view."""
+    area, rect = work_area(hwnd), window_rect(hwnd)
+    if area is None or rect is None:
+        return None
+    x = max(area[0], min(rect[0], area[0] + area[2] - rect[2]))
+    y = max(area[1], min(rect[1], area[1] + area[3] - rect[3]))
+    return (x, y) if (x, y) != rect[:2] else None
 
 
 def window_rect(hwnd):
@@ -362,6 +428,33 @@ def restore(hwnd):
 
 def minimize(hwnd):
     _ShowWindow(hwnd, SW_MINIMIZE)
+
+
+def windows_above(hwnd):
+    """The windows in front of this one, front to back, for put_behind().
+    Not the always-on-top ones: behind one of those is a place among them,
+    and it would make this window one too."""
+    above = []
+    for other, _title in all_windows():
+        if other == hwnd:
+            return above
+        if not _GetWindowLongW(other, GWL_EXSTYLE) & WS_EX_TOPMOST:
+            above.append(other)
+    return []                        # not among them: nothing is known to be
+
+
+def put_behind(hwnd, above):
+    """Put a window restore() raised back behind the windows that were in
+    front of it: behind whichever of `above` is the lowest now, not the one
+    that was then. The film is raised as it comes back, so it can be over
+    the main window it was under, and behind the film alone the browser
+    covered StreamSync's controls. With none of them up it stays where it
+    is. Nothing is activated or moved."""
+    now = [other for other, _title in all_windows()
+           if other in above and other != hwnd and not is_minimized(other)]
+    if now:
+        _SetWindowPos(hwnd, now[-1], 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
 
 def bring_forward(hwnd):

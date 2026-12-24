@@ -226,7 +226,7 @@ def state():
         "swapped": app._swapped,
         "swap_target": app._swap_target,
         "owes_fullscreen": app._was_fullscreen,
-        "status": app.status_lbl.cget("text"),
+        "status": app._status_text,
         "front": seen["front"],
         "helper_visible": seen["helper_visible"],
         "helper_front": seen["helper_front"],
@@ -317,7 +317,7 @@ def at_least_one(v):
 
 
 def status():
-    return app.status_lbl.cget("text")
+    return app._status_text        # whole: the label shortens a long one
 
 
 FULL = {"fs_flag": True, "fs_attr": True, "fills_screen": True}

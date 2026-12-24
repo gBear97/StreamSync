@@ -77,6 +77,55 @@ def no_display_checks():
         "settings", "people", "pause", "play", "stop", "frame_back", "frame_fwd",
         "download", "chevron"})
     check("theme scale starts at 1", theme.px(36), 36)
+    shortened()
+
+
+def shortened():
+    """widgets.shorten: what stays of a message too long for its place is
+    the part that says what to try."""
+    def cut(text, room):
+        return widgets.shorten(text, lambda part: len(part) <= room)
+
+    advice = "The commentary may be drowning the film audio; try a louder scene."
+    weak = ("Matched stream audio at 1:12:40.1 (score 4.2, peak z 9). Weak match - NOT "
+            "applied, playback left where it was. " + advice)
+    check("shorten: a text that fits is left alone", cut(weak, len(weak)), weak)
+    check("shorten: the aside goes first", cut(weak, 160),
+          weak.replace(" (score 4.2, peak z 9)", ""))
+    check("shorten: then what happened", cut(weak, 130),
+          "Weak match - NOT applied, playback left where it was. " + advice)
+    check("shorten: down to the advice", (cut(weak, 70), cut(weak, 20)),
+          (advice, "Try a louder scene."))
+    slow = ("Sync failed: VLC was still opening the film after 60 s. If macOS is asking whether "
+            "StreamSync may open the film's folder, allow it; if the film is on an external or "
+            "network drive, check it is connected. Then sync again.")
+    check("shorten: advice in the middle outweighs the few words after it", cut(slow, 160),
+          "If macOS is asking whether StreamSync may open the film's folder, allow it; if the "
+          "film is on an external or network drive, check it is connected.")
+    check("shorten: a clause that ends the message ends in a full stop", cut(slow, 80),
+          "If macOS is asking whether StreamSync may open the film's folder, allow it.")
+    check("shorten: a film's year is not an aside",
+          cut("Could not reopen Example Film (2014).mkv (its drive has gone).", 45),
+          "Could not reopen Example Film (2014).mkv.")
+    loaded = ("Loaded Example Film (1999) 1080p.mkv. Sync to stream starts it where the stream "
+              "is; Space plays it from here.")
+    for part in ("(1999)", "(Restored)"):
+        text = loaded.replace("(1999)", part)
+        got = {cut(text, room) for room in range(75, len(text))}
+        check(f"shorten: nor is {part} in the middle of the name: the name goes whole or not "
+              "at all", [t for t in got if "Example" in t and part not in t], [])
+    check("shorten: ...and a name alone keeps it",
+          cut("Loaded Example Film (1999) 1080p.mkv (from the last drive).", 40),
+          "Loaded Example Film (1999) 1080p.mkv.")
+    path = "VLC could not open D:/" + "long/" * 40 + "Example.mkv."
+    got = cut(path, 60)
+    check("shorten: one long sentence loses its middle",
+          (len(got) <= 60, got[:15], got[-12:], got.count("…")),
+          (True, "VLC could not o", "Example.mkv.", 1))
+    check("shorten: many pieces are not all tried",
+          cut("One. " * 40 + "Try this one.", 40).endswith("Try this one."), True)
+    check("shorten: nothing at all fits", cut(weak, 0), "…")
+    check("shorten: nothing to say", cut("", 0), "")
 
 
 # ---------------------------------------------------------------- with Tk
@@ -138,10 +187,21 @@ def buttons(root, top):
     pump(root)
     check("config command", calls[-1], "new")
     check("Return is bound", "<Key-Return>" in b.bind(), True)
-    check("Space is not bound (the pause key)", "<Key-space>" in b.bind(), False)
     b._key()                     # what the Return binding runs
     pump(root)
     check("Return invokes", calls[-1:] + [len(calls)], ["new", 4])
+    # Space, by what its binding runs: used in a window with no use for the
+    # key, left to one that has (the main window's pause key)
+    n = len(calls)
+    check("Space is bound", "<Key-space>" in b.bind(), True)
+    check("Space invokes in a dialog", b._space(), "break")
+    pump(root)
+    check("...once", len(calls), n + 1)
+    top.bind("<space>", lambda e: None)
+    check("Space is left to a window that binds it", b._space(), None)
+    pump(root)
+    check("...and does nothing else there", len(calls), n + 1)
+    top.unbind("<space>")
 
     # the focus ring: drawn on <FocusIn>, which needs the OS's focus, so
     # the handler is called directly
@@ -297,6 +357,10 @@ def variable_controls(root, top):
     check("Check repaints on var.set", theme.ACCENT in fills(c), True)
     c.invoke()
     check("Check invoke flips the variable", follow.get(), False)
+    c._space()
+    check("Space flips a Check", follow.get(), True)
+    c._space()
+    check("...and back", follow.get(), False)
 
     player = tk.StringVar(top, value="embedded")
     picked = []
@@ -314,6 +378,11 @@ def variable_controls(root, top):
     player.set("external")       # a write from code: a failed switch resets it
     check("Radios repaint on var.set",
           (theme.ACCENT in fills(r1), theme.ACCENT in fills(r2)), (False, True))
+    r1._space()
+    pump(root)
+    check("Space picks a Radio", (player.get(), picked), ("embedded", ["embedded"]))
+    player.set("external")
+    del picked[:]
     click(r1)
     pump(root)
     check("a Radio click picks its value", (player.get(), picked), ("embedded", ["embedded"]))
@@ -620,6 +689,28 @@ def walk(w):
         yield from walk(c)
 
 
+def two_lines(root):
+    """widgets.fit_lines: a label's text shortened to two lines as Tk wraps
+    them."""
+    tk = widgets.tk
+    top = tk.Toplevel(root)
+    top.withdraw()
+    lbl = tk.Label(top, font=theme.font(12), wraplength=theme.px(380), justify="left", bd=0,
+                   padx=0, pady=0, highlightthickness=0)
+    line = int(root.tk.call("font", "metrics", theme.font(12), "-linespace"))
+    advice = "try a louder scene."
+    for text, whole in (("Synced - stream at 1:12:40", True),
+                        ("Matched stream audio at 1:12:40.1 (score 4.2, peak z 9). Weak match - "
+                         "NOT applied, playback left where it was. The commentary may be "
+                         "drowning the film audio; " + advice, False)):
+        widgets.fit_lines(lbl, text)
+        check(f"fit_lines: two lines at most ({text[:20]}...)",
+              lbl.winfo_reqheight() <= 2 * line, True)
+        check("fit_lines: whole if it fits", lbl.cget("text") == text, whole)
+    check("fit_lines: the advice stays", lbl.cget("text").endswith(advice), True)
+    top.destroy()
+
+
 def scaled(root):
     """Sizes are design px: each control scales its own (design rule 3)."""
     tk = widgets.tk
@@ -853,6 +944,7 @@ def main():
             pump(root, 0.1)
             part(root, top)
             top.destroy()
+        two_lines(root)
         theme.init(1.0, family)
         scaled(root)
         theme.init(scale, family)

@@ -28,6 +28,7 @@ No config: the app object is built from its film-window parts only, so
 nothing here can load a film or save ~/.streamsync.json.
 """
 
+import collections
 import ctypes
 import os
 import queue
@@ -224,7 +225,10 @@ def make_app(root, platform):
             self.fullscreen = False
             self._swapped = self._was_fullscreen = False
             self._closing = self._exit_hard = False
-            self._sync_state, self._synced_at = "none", None
+            self._sync_state, self._synced_at, self._sync_at = "none", None, None
+            self._lock, self._lock_after = collections.deque(maxlen=3), 0.0
+            self._status_syncs, self._status_until = False, None
+            self._ago_shown = None
             self._film_length, self._pos = None, (None, None)
             self._settings = self._party = self._update_dialog = None
             self.mute_var = tk.BooleanVar(root, value=True)
@@ -258,7 +262,8 @@ def make_app(root, platform):
                 player=self.embedded, busy=False, video_path="film.mkv",
                 external=types.SimpleNamespace(fullscreen_toggle=lambda: None),
                 sync=run("sync"), resync=run("resync"), nudge=nudge,
-                use_external=use_external, use_embedded=use_embedded)
+                use_external=use_external, use_embedded=use_embedded,
+                session_running=lambda: False)
             self.fs_calls, self.pauses, self.popups = fs_calls, 0, []
             self.fg = fg
             self._build_video_window()
@@ -1168,7 +1173,7 @@ def sync_args(root):
         _fs_resync=widgets.FlatButton(root, "Resync here"),
         _fs_full=widgets.FlatButton(root, "Resync (full)"),
         _ready=lambda: True, _sync_state="none",
-        _show_sync_state=lambda *a: "")
+        _show_sync_state=lambda *a: "", _drop_lock=lambda: None)
     s._set_busy = lambda on: shell.Shell._set_busy(s, on)
     for kw in ({}, {"resync": True}, {"whole": True}):
         assert shell.Shell._sync(s, **kw) is True
@@ -1306,7 +1311,7 @@ def overlays_per_fullscreen(root, a):
     film. What the app had told the old bar carries over. Windows keeps
     the one bar."""
     old_bar = a.fs_bar
-    a._fs_status.config(text="Synced (test)")
+    a._fs_say("Synced (test)")
     for b in (a._fs_resync, a._fs_full):
         b.config(state="disabled")
     a._fs_hold = True
@@ -1332,7 +1337,7 @@ def overlays_per_fullscreen(root, a):
         a._fs_hold = False
         for b in (a._fs_resync, a._fs_full):
             b.config(state="normal")
-        a._fs_status.config(text="")
+        a._fs_say("")
         a._set_fullscreen(False)
         pump(root, 0.2)
     if a.OVERLAYS_PER_FULLSCREEN:

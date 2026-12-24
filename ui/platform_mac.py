@@ -240,7 +240,7 @@ class Adapter(adapter.PlatformAdapter):
                 # not on the Tk thread.
                 def report():
                     where = diagnostics.log_report("attach_tk failed")
-                    self.q.put(("status", "Video embedding is unavailable here - playback "
+                    self.q.put(("notice", "Video embedding is unavailable here - playback "
                                           f"will be audio-only. Details: {where}"))
                 threading.Thread(target=report, daemon=True).start()
 
@@ -381,7 +381,7 @@ class Adapter(adapter.PlatformAdapter):
             try:
                 names = macwindowctl.list_gui_apps()
             except Exception as e:
-                self.q.put(("status", f"Could not list apps: {e}"))
+                self.q.put(("notice", f"Could not list apps: {e}"))
                 return
             self.q.put(("apps", names))
         threading.Thread(target=work, daemon=True).start()
@@ -484,10 +484,10 @@ class Adapter(adapter.PlatformAdapter):
             if not app_name:
                 if show:
                     if why is not None:
-                        self.q.put(("status", f"App swap failed: {why}"
+                        self.q.put(("notice", f"App swap failed: {why}"
                                               f"{AUTOMATION_HINT}"))
                     else:
-                        self.q.put(("status", "Pick the stream's browser in "
+                        self.q.put(("notice", "Pick the stream's browser in "
                                               "Settings > Stream app first."))
                 diagnostics.log("swap: no stream app to "
                                 + ("show" if show else "hide")
@@ -530,7 +530,7 @@ class Adapter(adapter.PlatformAdapter):
                 diagnostics.log(f"swap: {'showing' if show else 'hiding'} "
                                 f"{app_name!r} failed: {e}")
                 self._swap_app = ""  # that app may have quit - look again
-                self.q.put(("status", f"App swap failed: {e}"
+                self.q.put(("notice", f"App swap failed: {e}"
                                       f"{AUTOMATION_HINT}"))
                 self.q.put(("swapdone", seq, show, False, shown))
                 continue

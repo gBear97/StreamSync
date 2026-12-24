@@ -24,8 +24,12 @@ back at its size from before the snap. What is tested:
 - a film window the user closed or minimized stays that way through the
   pause and after it, fullscreen or not;
 - a film brought back by hand during the pause is left where it is;
-- the browser is raised on the pause and minimized on the resume, as
-  before;
+- the browser is raised on the pause and put back as it was on the
+  resume: minimized if it was, else left up, behind the windows that were
+  in front of it (it was minimized all the same, and a stream on a second
+  monitor was gone after the first pause);
+- the main window's minimum is no more than the taskbar leaves room for,
+  and a window Windows opened partly under it is moved clear;
 - every pause and resume leaves a few "swap: ..." lines in the log - what
   asked for it, the browser window restored or minimized and its title,
   the film window hidden, left alone or shown again and where, fullscreen
@@ -130,6 +134,9 @@ class Windowctl(types.ModuleType):
         self.found_stream = BROWSER
         self.find_calls = []
         self.minimized = set()
+        self.above = []              # the windows in front of the browser
+        self.room = None             # the most the main window's inside can be
+        self.move_to = None          # where into_work_area() says it belongs
         self.visible = True
         self.child_rects = {}
         self.client_rects = {}
@@ -172,14 +179,29 @@ class Windowctl(types.ModuleType):
         if self.fail is not None:
             raise self.fail
         self.calls.append(("restore", hwnd))
+        self.minimized.discard(hwnd)
 
     def minimize(self, hwnd):
         if self.fail_minimize is not None:
             raise self.fail_minimize
         self.calls.append(("minimize", hwnd))
+        self.minimized.add(hwnd)
 
     def bring_forward(self, hwnd):
         self.calls.append(("bring_forward", hwnd))
+        self.minimized.discard(hwnd)
+
+    def windows_above(self, hwnd):
+        return list(self.above)
+
+    def put_behind(self, hwnd, above):
+        self.calls.append(("put_behind", hwnd, tuple(above)))
+
+    def room_inside(self, hwnd):
+        return self.room
+
+    def into_work_area(self, hwnd):
+        return self.move_to
 
     def is_valid(self, hwnd):
         return True
@@ -236,7 +258,8 @@ def patch(name, value):
 
 def make():
     """The shared shell with the Windows adapter over the fakes, with a
-    film loaded the way Open film... does, playing in its window."""
+    film loaded the way Open film... does, playing in its window, and the
+    stream's browser minimized."""
     def toplevel(*a, **kw):
         w = Win(*a, **kw)
         wc.windows[w.hwnd] = w
@@ -266,6 +289,8 @@ def make():
     wc.found_stream = BROWSER
     wc.find_calls.clear()
     wc.minimized.clear()
+    wc.minimized.add(BROWSER)
+    wc.above = []
     wc.visible = True
     wc.child_rects.clear()
     wc.client_rects.clear()
@@ -490,6 +515,110 @@ def test_swap_leaves_a_trace_in_the_log():
     print("swap: each pause and resume leaves a few lines in the log, and only they do")
 
 
+def test_browser_goes_back_as_it_was():
+    CHAT = 0xD0
+    # up before the pause: on the other monitor, or behind the film
+    app, film = make()
+    film.move((400, 300, 974, 578))
+    wc.minimized.clear()
+    wc.above = [film.hwnd, CHAT]
+    for _round in range(3):
+        pause(app)
+        assert wc.calls[-1] == ("restore", BROWSER), wc.calls
+        wc.calls.clear()
+        app.log.swaps()
+        play(app)
+        # the film first, then the browser behind what it was behind
+        assert wc.names() == ["put_placement", "put_behind"], wc.calls
+        assert wc.calls[-1] == ("put_behind", BROWSER, (film.hwnd, CHAT)), wc.calls
+        assert app.log.swaps()[-1] == (
+            "swap: stream window 0xb0 'xQc - Twitch - Brave' left up, as before the pause; "
+            "the keyboard is with no window")
+        wc.calls.clear()
+
+    wc.foreground = lambda: BROWSER         # refused it: the log is how one would know
+    try:
+        pause(app)
+        play(app)
+        assert app.log.swaps()[-1].endswith(
+            "; the keyboard is with 0xb0 'xQc - Twitch - Brave'")
+    finally:
+        del wc.foreground
+    wc.calls.clear()
+
+    # minimized by hand since: the next pause finds it so, and puts it back so
+    wc.minimized.add(BROWSER)
+    pause(app)
+    wc.calls.clear()
+    play(app)
+    assert wc.names() == ["minimize", "put_placement"], wc.calls
+
+    # a pause while picture timing has it up: it was minimized before that
+    app, film = make()
+    app._stream_for_measure()
+    assert BROWSER not in wc.minimized and app._measure_hwnd == BROWSER
+    pause(app)
+    app._measure_done()                 # ends during the pause: the swap has the window
+    assert BROWSER not in wc.minimized
+    play(app)
+    assert BROWSER in wc.minimized, wc.calls
+
+    # the VLC app: its window back first here too
+    app, film = make()
+    app.ctl.external = types.SimpleNamespace(proc=types.SimpleNamespace(pid=4242))
+    app.ctl.player = app.ctl.external
+    wc.vlc = VLC
+    wc.minimized.clear()
+    wc.above = [VLC]
+    app._stream_swap(True)
+    wc.calls.clear()
+    app._stream_swap(False)
+    assert wc.calls == [("restore", VLC), ("put_behind", BROWSER, (VLC,))], wc.calls
+    print("swap: a browser that was up stays up, behind what it was behind; one that was "
+          "minimized is minimized again")
+
+
+def test_main_window_keeps_clear_of_the_taskbar():
+    class Root(mac.Root):
+        """A root that remembers its minimum size and where it was put."""
+        small = at = None
+
+        def wm_maxsize(self):
+            return 4804, 1133           # Tk's: every monitor's width, taskbar and all
+
+        def minsize(self, w, h):
+            self.small = w, h
+
+        def frame(self):
+            return "0x77"
+
+        def geometry(self, at):
+            self.at = at
+
+    from ui import theme
+    real, mac.Root = mac.Root, Root
+    scale = theme.SCALE, theme.FAMILY
+    ui_scale = platform_win.Adapter._ui_scale
+    platform_win.Adapter._ui_scale = lambda self: 1.5
+    try:
+        for room, want in ((None, (840, 996)), ((1900, 952), (840, 952)),
+                           ((1900, 1300), (840, 996))):
+            wc.room = room
+            app, _film = make()
+            assert app.root.small == want, (room, app.root.small)
+        app._present_root()
+        assert app.root.at is None, "a window clear of the taskbar was moved"
+        wc.move_to = (52, 0)
+        app._present_root()
+        assert app.root.at == "+52+0", app.root.at
+    finally:
+        wc.room = wc.move_to = None
+        mac.Root = real
+        platform_win.Adapter._ui_scale = ui_scale
+        theme.init(*scale)
+    print("main window: its minimum fits the work area, and it is moved clear of the taskbar")
+
+
 def test_swap_disabled_while_paused_still_unwinds():
     app, film = make()
     app._set_fullscreen(True)
@@ -529,6 +658,7 @@ def test_stream_hwnd_separation():
         # after a pause it is last in the windows' order, and a second window that looks
         # like the stream (a chat pop-out) would be what the search finds next
         wc.found_stream = OTHER
+        wc.minimized.add(OTHER)
         wc.find_calls.clear()
         pause(app)
         assert wc.find_calls[-1] == (BROWSER, ""), wc.find_calls
@@ -632,6 +762,8 @@ def main():
     test_closed_or_minimized_film_stays_so()
     test_film_brought_back_by_hand_is_left_there()
     test_swap_leaves_a_trace_in_the_log()
+    test_browser_goes_back_as_it_was()
+    test_main_window_keeps_clear_of_the_taskbar()
     test_swap_disabled_while_paused_still_unwinds()
     test_stream_hwnd_separation()
     test_swap_failure_rollback_and_resume_resilience()

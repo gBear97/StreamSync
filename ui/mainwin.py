@@ -14,6 +14,7 @@ import sys
 import tkinter as tk
 from types import SimpleNamespace
 
+from controller import parse_time
 from ui import theme, widgets
 from version import __version__
 
@@ -46,6 +47,8 @@ SYNC_STATES = {
 }
 # Only a match that moved the film has a time worth counting from.
 AGO_STATES = ("synced", "weak")
+SYNC_LABEL = "Sync to stream"
+STOP_LABEL = "Stop"          # what the same button does while a sync runs
 
 
 def _measure(widget, font, text):
@@ -58,11 +61,12 @@ class MainWindow:
     never ctl or the settings.
 
     Public widgets, for the Shell and the tests: file_lbl, status_lbl (a
-    tk.Label), sync_btn, resync_btn, offset_lbl, timeline, play_btn,
-    mute_btn, subs_btn, party_btn, film_link; and the two boards,
+    tk.Label), sync_btn, hint_btn, resync_btn, offset_lbl, timeline,
+    play_btn, mute_btn, subs_btn, party_btn, film_link; and the two boards,
     first_frame and main_frame."""
 
     VIEWS = ("_show_main_state", "_show_film", "_show_film_link", "_show_sync_state",
+             "_show_lock", "_show_hint", "_show_stop",
              "_show_ago", "_show_auto_sub", "_show_watch_line", "_show_position",
              "_preview_position",
              "_show_mute", "_show_subtitle", "_show_offset", "_show_party_live",
@@ -78,6 +82,13 @@ class MainWindow:
             maxw, maxh = (int(v) for v in self.root.wm_maxsize())
         except (TypeError, ValueError, AttributeError, tk.TclError):
             maxw = maxh = 1 << 20    # a stand-in Tk (tests) has no screen
+        # Nor more than there is clear of the taskbar, which Tk's maximum on
+        # Windows leaves out: at 150% on a 1080p screen the minimum came to
+        # 1052 px of window against 1008, and the footer sat under it. (The
+        # board itself asks for about 610 of the 664.)
+        room = self._window_room()
+        if room is not None:
+            maxw, maxh = min(maxw, room[0]), min(maxh, room[1])
         self.root.minsize(min(px(560), maxw), min(px(664), maxh))
         outer = tk.Frame(self.root, bg=theme.GROUND)
         outer.pack(fill="both", expand=True, padx=px(26), pady=(px(22), px(20)))
@@ -102,7 +113,7 @@ class MainWindow:
         self.status_lbl = tk.Label(outer, text="", font=theme.font(12), fg=theme.MUTED,
                                    bg=theme.CARD, anchor="nw", justify="left", bd=0,
                                    padx=0, pady=0, highlightthickness=0)
-        self._status_shown = False
+        self._status_text = ""       # whole; the label shows what fits of it
         self._in_main = False
 
         self._show_sync_state("none")
@@ -238,10 +249,16 @@ class MainWindow:
         sync.pack(fill="x", pady=(px(18), 0))
         buttons = tk.Frame(sync.body, bg=card_bg)
         buttons.pack(fill="x")
-        self.sync_btn = widgets.FlatButton(buttons, "Sync to stream", kind="primary",
+        self.sync_btn = widgets.FlatButton(buttons, SYNC_LABEL, kind="primary",
                                            height=48, font=font(16, True),
-                                           command=lambda: self._sync())
+                                           command=lambda: self._sync_pressed())
+        self._hint_shown, self._stop_shown = "", False
         self.sync_btn.pack(side="left", fill="x", expand=True)
+        # beside it only while Settings' "Start searching near" is set, when
+        # the button says where it will search (_show_hint)
+        self.hint_btn = widgets.FlatButton(buttons, "Clear", kind="ghost", height=48,
+                                           font=font(14), padx=14,
+                                           command=lambda: self._clear_hint())
         self.resync_btn = widgets.FlatButton(buttons, "Resync", icon="resync", kind="secondary",
                                              height=48, font=font(15), padx=18,
                                              command=lambda: self._resync())
@@ -403,20 +420,6 @@ class MainWindow:
             full = _measure(self.subs_btn, f, text)
             self.subs_btn.config(text=widgets.ellipsize(text, f, max(1, full - over)))
 
-    def _cap_status_lines(self):
-        """At most two lines of status: a long engine message is cut, not
-        allowed to push the cards apart. The text itself stays whole, for
-        status_lbl.cget("text")."""
-        lbl = self.status_lbl
-        lbl.config(height=0)
-        need = lbl.winfo_reqheight()
-        if not isinstance(need, int):
-            return               # a stand-in Tk (tests) has no geometry
-        line = int(lbl.tk.call("font", "metrics", lbl.cget("font"), "-displayof", lbl,
-                               "-linespace"))
-        if need > 2 * line:
-            lbl.config(height=2)
-
     def _place_status(self):
         """Pack the status line into the board on show, or hide it.
 
@@ -426,18 +429,24 @@ class MainWindow:
         "Couldn't find the stream window..." moved the timeline 9-12 px
         down on the PC just as a jump was clicked, and the click missed.
         FirstRun has nothing under its line to move: there it shows only
-        while it has something to say, and grows to two lines at most."""
+        while it has something to say, and grows to two lines at most.
+
+        A message too long for two lines is shortened to what is most use
+        (widgets.shorten): cut off at the second line's end, "Weak match -
+        NOT applied..." lost the advice it ends with."""
         px, lbl = theme.px, self.status_lbl
         lbl.pack_forget()
         if self._in_main:
-            lbl.config(bg=theme.CARD, wraplength=px(CARD_INNER_W), height=2)
+            lbl.config(bg=theme.CARD, wraplength=px(CARD_INNER_W))
+            widgets.fit_lines(lbl, self._status_text)
+            lbl.config(height=2)
             lbl.pack(after=self._state_row, fill="x", pady=(px(6), 0))
             return
-        if not self._status_shown:
+        if not self._status_text:
             return
         lbl.config(bg=theme.GROUND, wraplength=px(CONTENT_W))
+        widgets.fit_lines(lbl, self._status_text)
         lbl.pack(after=self._listen_row, fill="x", pady=(px(10), 0))
-        self._cap_status_lines()
 
     # --- views --------------------------------------------------------------------
 
@@ -485,6 +494,36 @@ class MainWindow:
         if state not in AGO_STATES:
             self._ago_lbl.config(text="")
         return f"{strong}{rest}"
+
+    def _show_lock(self, ms):
+        """The sync-state row while the film is held in step with the
+        stream: how closely, in place of when it was last synced."""
+        self._sync_dot.set(theme.SYNCED)
+        self._sync_strong.config(text="In step")
+        self._sync_rest.config(text=f", within {ms} ms")
+        self._ago_lbl.config(text="")
+
+    def _show_hint(self, text):
+        """Where the next sync starts searching, on the button that does it,
+        with Clear beside it ("": the whole film, the plain button). In the
+        button row, so nothing under it moves as this comes and goes. While
+        a sync runs the button says Stop (_show_stop)."""
+        self._hint_shown = text
+        if not text:
+            self.sync_btn.config(text=STOP_LABEL if self._stop_shown else SYNC_LABEL)
+            self.hint_btn.pack_forget()
+            return
+        try:
+            text = widgets.fmt_clock(parse_time(text))   # "83" reads 1:23
+        except (TypeError, ValueError):
+            pass                     # an old settings file's: as it was typed
+        self.sync_btn.config(text=STOP_LABEL if self._stop_shown else f"Sync near {text}")
+        self.hint_btn.pack(side="left", after=self.sync_btn, padx=(theme.px(10), 0))
+
+    def _show_stop(self, on):
+        """The Sync button stops the sync that runs (on), or starts one."""
+        self._stop_shown = on
+        self._show_hint(self._hint_shown)
 
     def _show_ago(self, text):
         self._ago_lbl.config(text=text)
@@ -562,10 +601,11 @@ class MainWindow:
             text = widgets.ellipsize(text, f, max(1, room))
         self._listen_lbl.config(text=text + tail)
 
-    def _show_status_line(self, visible):
-        """Show or hide status_lbl's line; the Shell sets its text. On Main
-        its two lines stay either way (_place_status)."""
-        self._status_shown = bool(visible)
+    def _show_status_line(self, text):
+        """status_lbl's line, "" for none. On Main its two lines stay either
+        way (_place_status)."""
+        self._status_text = text
+        self.status_lbl.config(text=text)
         self._place_status()
 
 
@@ -616,6 +656,12 @@ class _Gallery(MainWindow):
     def _device_label(self, value):
         return value
 
+    def _window_room(self):
+        return None
+
+    def _clear_hint(self):
+        self._show_hint("")
+
     def _choose_file(self):
         self.ctl.video_path = FILM_NAME
         self._film_length = FILM_LENGTH
@@ -624,6 +670,9 @@ class _Gallery(MainWindow):
         self._show_sync_state("none")
         self._tick()
 
+    def _sync_pressed(self):
+        self._sync()
+
     def _sync(self):
         self._show_sync_state("syncing")
         self.root.after(1200, lambda: (self._show_sync_state("synced", self._t or 0),
@@ -631,6 +680,7 @@ class _Gallery(MainWindow):
 
     def _resync(self):
         self._show_sync_state("missed")
+        self._show_hint("1:10:00")   # what one might set in Settings then
 
     def _on_auto_toggle(self):
         self._show_auto_sub()
@@ -677,13 +727,13 @@ class _Gallery(MainWindow):
         self._show_offset(0.0)
 
     def _open_settings(self):
-        """Cycles the status line: none, one line, a long one cut to two."""
+        """Cycles the status line: none, one line, a long one shortened to
+        two."""
         self._statuses = (self._statuses + 1) % 3
-        self.status_lbl.config(text=("", "Matched at 1:12:40 (score 0.83).",
-                                     "Couldn't list the audio devices: " + "the device "
-                                     "went away while it was being opened, " * 6)
+        self._show_status_line(("", "Matched at 1:12:40 (score 0.83).",
+                                "Couldn't list the audio devices: " + "the device "
+                                "went away while it was being opened, " * 6)
                                [self._statuses])
-        self._show_status_line(bool(self.status_lbl.cget("text")))
 
     def _open_watch_party(self):
         self._live = not getattr(self, "_live", False)

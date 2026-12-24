@@ -411,14 +411,14 @@ class FilmWindow:
             self._hide_fs_bar()
         if self._fs_after is not None:
             self.video_win.after_cancel(self._fs_after)
-        status = self._fs_status.cget("text")
+        status = self._fs_said
         states = [b.cget("state") for b in (self._fs_resync, self._fs_full)]
         # the pointer's last place and time too: a move repeating it is
         # still not a move
         kept = (self._fs_hold, self._fs_xy, self._fs_moved, self._fs_pos)
         self.fs_bar.destroy()
         self._build_fs_bar()
-        self._fs_status.config(text=status)
+        self._fs_say(status)
         for b, state in zip((self._fs_resync, self._fs_full), states):
             b.config(state=state)
         self._fs_hold, self._fs_xy, self._fs_moved, self._fs_pos = kept
@@ -486,11 +486,16 @@ class FilmWindow:
         self._fs_full = self._fs_button(
             row, lambda: self._fs_resync_clicked(whole=True),
             "Resync (full)", "resync")
-        # width=1: a long status is cut off, not a reason to widen the bar
-        self._fs_status = tk.Label(row, width=1, anchor="w", bg=bg,
+        # width=1: a long status is no reason to widen the bar. It gets two
+        # lines, as high as the buttons beside it, and is shortened to what
+        # fits there (_fs_fit_status); on one line, cut off at its end, two
+        # thirds of a failed resync's reason and all of its advice were lost.
+        self._fs_status = tk.Label(row, width=1, anchor="w", justify="left", bg=bg,
                                    fg=theme.BAR_MUTED, font=font(12), **tight)
         self._fs_status.pack(side="left", fill="x", expand=True,
                              padx=(px(10), 0))
+        self._fs_said = ""           # the status whole
+        self._fs_status.bind("<Configure>", lambda e: self._fs_fit_status(e.width))
         self._bind_keys(bar)
         self.fs_bar = bar
         self._fs_hook = None         # its no-activate hook, kept alive
@@ -654,6 +659,18 @@ class FilmWindow:
                 text="-:--" if t is None else widgets.fmt_clock(t))
             self._fs_track.set(min(1.0, max(0.0, t / n))
                                if t is not None and n else None)
+
+    def _fs_say(self, text):
+        """The bar's status: the latest one, or a sync's headline."""
+        self._fs_said = text
+        self._fs_status.config(text=text)
+        self._fs_fit_status(self._fs_status.winfo_width())
+
+    def _fs_fit_status(self, width):
+        # the width the bar's layout gives it; 1 until it has been laid out
+        if isinstance(width, int) and width > 1:
+            self._fs_status.config(wraplength=width)
+            widgets.fit_lines(self._fs_status, self._fs_said)
 
     def _fs_can_seek(self):
         t, n = self._fs_pos

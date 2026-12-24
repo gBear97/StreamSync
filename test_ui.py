@@ -847,6 +847,9 @@ def first_run(env, root, app):
     check("the app read the screen's maximum to build the main window",
           bool(env.screen_max), True)
     maxw, maxh = env.screen_max[-1] if env.screen_max else root.wm_maxsize()
+    room = app._window_room()                 # Windows: less the taskbar and the frame
+    if room is not None:
+        maxw, maxh = min(maxw, room[0]), min(maxh, room[1])
     full = (root.winfo_width() >= min(theme.px(560), maxw),
             root.winfo_height() >= min(theme.px(664), maxh))
     check("the main window is its full size", full, (True, True))
@@ -1573,7 +1576,7 @@ def party_leftovers(env, root, app):
         check("a refused copy says why under Join", under(d.join_err), (REFUSAL, True))
         check("with Join and the code back in view",
               (d.idle.winfo_ismapped(), d.join_code.get()), (1, "ABCD-EFGH"))
-        check("and the main window says it too", app.status_lbl.cget("text"), REFUSAL)
+        check("and the main window says it too", app._status_text, REFUSAL)
         shot(root, d.win, "05-watch-party-refused")
 
         # item 4: the code typed survives the window - and so does why
@@ -1984,6 +1987,437 @@ def regressions(env, root, app):
         app.check_updates_var.set(False)
 
 
+# The review of 2026-12-22. These read what the windows would show, mapped or
+# not, so each can also be run by itself with every window withdrawn.
+
+def _result(at=None, trusted=True, applied=False, source="auto"):
+    return ("synced", {"match": FILM_AT, "at": time.perf_counter() if at is None else at,
+                       "trusted": trusted, "applied": applied, "source": source})
+
+
+def _row(app):
+    return app._sync_strong.cget("text") + app._sync_rest.cget("text")
+
+
+WEAK = ("Matched stream audio at 0:07.0 (score 0.2, peak z 4). Weak match - NOT applied, "
+        "playback left where it was. The commentary may be drowning the film audio; try a "
+        "louder scene.")
+
+
+def stale_lines(env, root, app):
+    """The status line and the sync row say what is so now."""
+    from ui import shell
+    # a weak sync, then a good check: the check's word stands alone
+    app.q.put(("status", WEAK))
+    app.q.put(_result(trusted=False, source="sync"))
+    pump(root, 0.2)
+    check("a weak sync's row", _row(app), "No match - the film was not moved")
+    check("...and its advice shows, whatever else is dropped",
+          app.status_lbl.cget("text").endswith("try a louder scene."), True)
+    check("...in the fullscreen bar too", "louder scene" in app._fs_said, True)
+    app.q.put(_result())
+    pump(root, 0.2)
+    check("a good check after it: the row, and nothing under it",
+          (_row(app), app.status_lbl.cget("text")), ("Synced - stream at 1:12:40", ""))
+    check("...and the bar gives the headline", app._fs_status.cget("text"),
+          "Synced - stream at 1:12:40")
+    app.q.put(("status", "Sync failed: Captured only silence."))
+    app.q.put(_result(applied=True, source="resume"))
+    pump(root, 0.2)
+    check("a resume clears an older failure as well", app.status_lbl.cget("text"), "")
+
+    # what is not about syncing is not a good match's to clear
+    swap = "App swap failed: not allowed (test)."
+    app.q.put(("notice", swap))
+    app.q.put(_result())
+    app.q.put(_result(applied=True, source="resume"))
+    pump(root, 0.2)
+    check("a good check leaves the app's own lines", app.status_lbl.cget("text"), swap)
+
+    # a drift correction is said with its result, and goes by itself
+    note = "Auto: corrected +0.11s drift (score 3.0, z 18)."
+    app.q.put(("status", note))
+    app.q.put(_result(applied=True))
+    pump(root, 0.2)
+    check("a correction is said", app.status_lbl.cget("text"), note)
+    left = (app._status_until or 0) - time.monotonic()
+    check("...for a while", 0 < left <= shell.NOTE_FOR, True)
+    app._tick_status()
+    check("...and not less", app.status_lbl.cget("text"), note)
+    app._status_until = time.monotonic() - 0.1
+    app._tick_status()
+    check("...then it goes", app.status_lbl.cget("text"), "")
+    check("...leaving the bar's headline", app._fs_status.cget("text"),
+          "Synced - stream at 1:12:40")
+    app.q.put(("status", note))
+    app.q.put(_result(applied=True))
+    app.q.put(("status", "Sync failed: Captured only silence."))
+    pump(root, 0.2)
+    check("a line after the note has no end of its own", app._status_until, None)
+
+    # an auto check that was in the queue as a sync began
+    app._set_busy(True)
+    app.q.put(_result())
+    pump(root, 0.2)
+    check("a check's result does not end a sync's Syncing", _row(app), "Syncing…")
+    app.q.put(("status", "Sync failed: Captured only silence."))
+    app.q.put(("busy_off",))
+    pump(root, 0.2)
+    check("...and the sync that failed says so",
+          (_row(app), app.status_lbl.cget("text"), app.sync_btn.cget("state")),
+          ("Sync failed", "Sync failed: Captured only silence.", "normal"))
+    app._set_busy(True)
+    app.q.put(_result(applied=True, source="sync"))
+    app.q.put(("busy_off",))
+    pump(root, 0.2)
+    check("a sync's own result does", (_row(app), app.status_lbl.cget("text")),
+          ("Synced - stream at 1:12:40", ""))
+
+
+def sync_can_be_stopped(env, root, app):
+    """While a sync runs its button is Stop; pressed, the controller is told once
+    and the button waits for the worker; then it says Sync again, hint and all."""
+    told = []
+    real = app.ctl.stop_sync if hasattr(app.ctl, "stop_sync") else None
+    app.ctl.stop_sync = lambda: told.append(1) or True
+    btn = lambda: (app.sync_btn.cget("text"), app.sync_btn.cget("state"))
+    try:
+        app._set_hint("1:00:00")
+        app.ctl._busy = True
+        app._set_busy(True)
+        check("a sync that runs can be stopped", btn(), ("Stop", "normal"))
+        app._show_hint("")                       # found: the hint goes before busy_off
+        check("...whatever becomes of the hint", btn(), ("Stop", "normal"))
+        app._show_hint("1:00:00")
+        app.sync_btn.invoke()
+        pump(root, 0.1)
+        check("Stop tells the controller", (told, btn()), ([1], ("Stop", "disabled")))
+        app.ctl._busy = False
+        app.q.put(("busy_off",))
+        pump(root, 0.2)
+        check("...and the button is back", btn(), ("Sync near 1:00:00", "normal"))
+        app._set_hint("")
+        check("...the plain one without a hint", btn(), ("Sync to stream", "normal"))
+    finally:
+        app.ctl._busy = False
+        if real is None:
+            del app.ctl.stop_sync
+        else:
+            app.ctl.stop_sync = real
+
+
+def hint_beside_sync(env, root, app):
+    """Settings' "Start searching near" shows on the Sync button while it is
+    set, and goes with the film or once the stream is found."""
+    def button():
+        return app.sync_btn.cget("text"), bool(app.hint_btn.winfo_manager())
+
+    def saved():
+        return json.loads(env.config.read_text()).get("hint")
+
+    plain, near = ("Sync to stream", False), ("Sync near 1:00:00", True)
+    check("no hint: the plain Sync button", (app.hint_var.get(), button()), ("", plain))
+    height = root.winfo_reqheight()
+    app._open_settings()
+    pump(root, 0.1)
+    d = app._settings
+    d.hint_field.set("1:00:00")
+    d.done()
+    pump(root, 0.1)
+    check("a hint from Settings shows on the button", button(), near)
+    check("...and is saved", saved(), "1:00:00")
+    check("...with nothing under it moved", root.winfo_reqheight(), height)
+    order = [w for w in app.sync_btn.master.pack_slaves()]
+    check("...Clear between Sync and Resync", order,
+          [app.sync_btn, app.hint_btn, app.resync_btn])
+    app.hint_btn.invoke()
+    pump(root, 0.1)
+    check("Clear clears it", (app.hint_var.get(), button(), saved()), ("", plain, ""))
+    check("...and says what the next sync does", app.status_lbl.cget("text"),
+          "The next sync searches the whole film.")
+    app._set_hint("83")
+    check("a hint in seconds reads as a time", button()[0], "Sync near 1:23")
+
+    # a sync that found the stream is done with it; nothing less is
+    app._set_hint("1:00:00")
+    app.q.put(_result(trusted=False, source="sync"))
+    app.q.put(_result())
+    app.q.put(_result(applied=True, source="resume"))
+    pump(root, 0.2)
+    check("a weak sync, a check and a resume leave the hint", button(), near)
+    app._open_settings()
+    pump(root, 0.1)
+    d = app._settings
+    app.q.put(_result(applied=True, source="sync"))
+    pump(root, 0.2)
+    check("a trusted sync clears it", (app.hint_var.get(), button(), saved()), ("", plain, ""))
+    check("...in an open Settings too", d.hint_field.get(), "")
+    d.done()
+    pump(root, 0.1)
+    check("...so Done does not put it back", app.hint_var.get(), "")
+    app._set_hint("0:30:00")
+    app._open_settings()
+    pump(root, 0.1)
+    d = app._settings
+    d.hint_field.set("0:45")
+    app._set_hint("")
+    check("a field being typed in is left alone", d.hint_field.get(), "0:45")
+    d.close()
+    pump(root, 0.1)
+
+    # the same film again keeps it, another one does not
+    app._set_hint("1:00:00")
+    app._film_loaded(str(env.film))
+    check("the same film opened again keeps the hint", button(), near)
+    app._film_loaded(str(env.work / "Another Example (2016).mkv"))
+    check("another film clears it", (app.hint_var.get(), button()), ("", plain))
+    app._film_loaded(str(env.film))
+    pump(root, 0.2)
+
+
+def player_kept(env, root, app):
+    """The player is not changed under a sync, or in a watch party."""
+    from ui import widgets
+    calls = []
+    real = app.ctl.use_external
+    app.ctl.use_external = lambda mute: calls.append(mute)
+    app._open_settings()
+    pump(root, 0.1)
+    d = app._settings
+    vlc = find(d.win, lambda w: isinstance(w, widgets.Radio) and w._value == "external")
+    try:
+        for label, why in (("a sync", "Wait for the current sync to finish, or stop it, before changing "
+                                      "the player."),
+                           ("a party", "Leave the watch party before changing the player.")):
+            if label == "a sync":
+                app.ctl._busy = True
+            else:
+                app.ctl.session = SimpleNamespace(stop_flag=threading.Event(), code="K7QX")
+            vlc.invoke()
+            pump(root, 0.1)
+            check(f"{label}: the player is not changed",
+                  (calls, app.player is app.embedded, app.player_var.get()),
+                  ([], True, "embedded"))
+            check(f"{label}: Settings says why",
+                  (d.player_note.cget("text"), bool(d.player_note.winfo_manager())), (why, True))
+            check(f"{label}: so does the status line", app.status_lbl.cget("text"), why)
+            app.ctl._busy, app.ctl.session = False, None
+        # free again: it is changed, and no older sync is claimed for it
+        app.q.put(_result(applied=True, source="sync"))
+        pump(root, 0.1)
+        vlc.invoke()
+        pump(root, 0.1)
+        check("with neither, it is changed", calls, [app.mute_var.get()])
+        check("...the reason goes", bool(d.player_note.winfo_manager()), False)
+        check("...and the row says it is not synced", _row(app), "Not synced yet")
+    finally:
+        app.ctl._busy, app.ctl.session = False, None
+        app.ctl.use_external = real
+        app.player_var.set("embedded")
+        d.close()
+        app._show_video_window()
+        app._session_changed()
+        pump(root, 0.1)
+
+
+def dialog_keys(env, root, app):
+    """Space works the focused control in a dialog, where it is not the
+    pause key; Esc and the close box always close Settings."""
+    from ui import widgets
+    app._open_settings()
+    pump(root, 0.1)
+    d = app._settings
+    swap = find(d.win, lambda w: isinstance(w, widgets.Check)
+                and w.cget("text") == "Show the stream while the film is paused")
+    before = app.swap_var.get()
+    check("Space on a check box in Settings is used", swap._space(), "break")
+    pump(root, 0.1)
+    check("...and flips it", app.swap_var.get(), not before)
+    swap._space()
+    pump(root, 0.1)
+    check("...and back", app.swap_var.get(), before)
+    sw = find(app.main_frame, lambda w: isinstance(w, widgets.Switch))
+    auto = app.auto_var.get()
+    check("Space on the main window's switch is left to it: the pause key",
+          (sw._space(), app.auto_var.get()), (None, auto))
+
+    # a field in error: Done stays, Esc and the close box do not
+    interval = app.interval_var.get()
+    d.hint_field.set("1.20.x")
+    d.interval_field.set("60")
+    d.done()
+    check("Done with a bad hint keeps Settings open", app._settings is d, True)
+    check("...and says why", d.hint_err.cget("text"), "Use h:mm:ss, m:ss or seconds.")
+    check("Esc and the close box have one way out",
+          (d.win.bind("<Escape>") != "", d.win.protocol("WM_DELETE_WINDOW") != ""), (True, True))
+    d.dismiss()
+    pump(root, 0.1)
+    check("...which closes it", app._settings, None)
+    check("...the good field applied, the bad one's setting as it was",
+          (app.interval_var.get(), app.hint_var.get()), (60, ""))
+    app.interval_var.set(interval)
+    app._on_auto_toggle()
+
+
+def held_in_step(env, root, app):
+    """How exactly the engine holds the film, in the sync-state row."""
+    from ui import shell, theme
+    SYNCED = "Synced - stream at 1:12:40"
+
+    def lock(ms, locked=True, at=None):
+        app.q.put(("lock", {"error": ms if ms is None else ms / 1000, "locked": locked,
+                            "at": time.perf_counter() if at is None else at}))
+        pump(root, 0.15)
+        return _row(app)
+
+    app.q.put(_result(applied=True, source="sync"))
+    pump(root, 0.1)
+    check("synced, before any word of it", _row(app), SYNCED)
+    check("within 5 ms", lock(-3.2), "In step, within 5 ms")
+    check("...in place of when it was synced", app._ago_lbl.cget("text"), "")
+    check("the worst of the last few shows, rounded up", lock(12.0), "In step, within 20 ms")
+    check("...so it is steady", (lock(1.0), lock(1.0), lock(1.0)),
+          ("In step, within 20 ms",) * 2 + ("In step, within 5 ms",))
+    app.q.put(_result())
+    pump(root, 0.15)
+    check("a check that finds it so does not flick the row", _row(app), "In step, within 5 ms")
+    app.q.put(_result(applied=True))
+    pump(root, 0.15)
+    check("one that had to move the film does: it was not in step", _row(app), SYNCED)
+    lock(3.0)
+    check("not locked: when it was synced again", lock(4.0, locked=False), SYNCED)
+    check("...and how long ago", app._ago_lbl.cget("text").endswith(" ago"), True)
+    check("too far off to be in step", (lock(3.0), lock(180.0)), ("In step, within 5 ms", SYNCED))
+    check("no number", (lock(3.0), lock(None)), ("In step, within 5 ms", SYNCED))
+    check("no word for a while", (lock(3.0), app._lock.append(
+        (time.perf_counter() - shell.LOCK_FRESH - 1, 0.003)), app._tick_status(), _row(app)),
+          ("In step, within 5 ms", None, None, SYNCED))
+    lock(3.0)
+    app.q.put(("watch", "paused", "Paused (test)"))
+    pump(root, 0.15)
+    check("a paused film is not in step", _row(app), SYNCED)
+    before = time.perf_counter()
+    app._mark_moved()
+    MOVED = "Moved by hand - Resync to line up again"
+    check("moved by hand", lock(2.0, at=before), MOVED)
+    app._fs_fit_status(theme.px(380))         # what the bar's next layout does
+    check("...on the fullscreen bar too, and still after a layout",
+          app._fs_status.cget("text"), MOVED)
+
+    # held in step is held in step, whatever was said last: a jump that
+    # landed back there, a resync that found nothing and left the film alone
+    check("moved, and in step again", lock(2.0), "In step, within 5 ms")
+    check("...then no word: synced, just now", (lock(2.0, locked=False),
+                                                app._ago_lbl.cget("text")), ("Synced", "0 s ago"))
+    for label, events, row in (
+            ("a resync that found nothing",
+             (("status", WEAK), _result(trusted=False, source="sync")),
+             "No match - the film was not moved"),
+            ("a sync that failed", (("status", "Sync failed: Captured only silence."),),
+             "Sync failed")):
+        early = time.perf_counter()
+        app._set_busy(True)
+        for event in events + (("busy_off",),):
+            app.q.put(event)
+        pump(root, 0.15)
+        check(f"{label}", (_row(app), bool(app._status_text)), (row, True))
+        check("...an older word is not about it", lock(2.0, at=early), row)
+        check("...the film held in step ends it, warning and all",
+              (lock(2.0), app._status_text, app._sync_dot._color, app._fs_said),
+              ("In step, within 5 ms", "", theme.SYNCED, "Synced"))
+    app.q.put(("notice", "Leave the watch party (test)."))
+    app._mark_moved()
+    check("...but not a line of the app's own", (lock(2.0), app._status_text),
+          ("In step, within 5 ms", "Leave the watch party (test)."))
+
+    # the VLC app's clock is not that good
+    app.ctl.player = SimpleNamespace(time=lambda: None, length=lambda: None,
+                                     is_playing=lambda: False)
+    try:
+        check("the VLC app: no better than its clock", lock(1.0), "In step, within 20 ms")
+        check("...and worse if it is", lock(30.0), "In step, within 50 ms")
+    finally:
+        app.ctl.player = app.embedded
+    app._set_busy(True)
+    check("a sync under way keeps its row", lock(2.0), "Syncing…")
+    app.q.put(("status", WEAK))
+    app.q.put(_result(trusted=False, applied=True, source="sync"))
+    app.q.put(("busy_off",))
+    pump(root, 0.15)
+    check("a first guess", _row(app), "Weak match - first guess at 1:12:40")
+    check("...that proves right", lock(3.0), "In step, within 5 ms")
+    check("...takes its warning with it", (app.status_lbl.cget("text"), app._sync_state,
+                                           app._sync_dot._color), ("", "synced", theme.SYNCED))
+
+
+def small_screen(env, root, app):
+    """The main window's minimum leaves room for the taskbar."""
+    from ui import theme
+    room = app._window_room()
+    if env.mac_adapter:
+        check("the Mac's own maximum is clear of the Dock", room, None)
+        return
+    import windowctl
+    area = windowctl.work_area(root.winfo_id())
+    check("the work area is read", area is not None and area[3] > 0, True)
+    check("the room for the main window is inside it",
+          0 < room[0] <= area[2] and 0 < room[1] < area[3], True)
+    w, h = root.wm_minsize()
+    check("the main window's minimum fits it", (w <= room[0], h <= room[1]), (True, True))
+    # 1080p at 150%: 1008 px clear of the taskbar, 56 of them title bar and
+    # frame. The boards ask for less than the 952 left at that scale.
+    asked = max(app.first_frame.winfo_reqheight(), app.main_frame.winfo_reqheight())
+    footer = app.party_btn.master.winfo_reqheight()
+    check("both boards fit a 1080p screen at 150%",
+          (asked + footer) / theme.SCALE + 18 + 22 + 20 <= 952 / 1.5, True)
+
+
+def auto_restored(env):
+    """"Keep in sync automatically" as it was left, on an app of its own:
+    on at the next start, with nothing listened for until a film is open."""
+    import controller
+    steps, monitors = [], []
+    real_step = controller.SyncController.auto_step
+    real_loop = controller.SyncController._loopback
+    controller.SyncController.auto_step = lambda self, state: steps.append(self.video_path) or 5
+    controller.SyncController._loopback = lambda self: monitors.append(1)
+    env.write_config({"auto": True, "auto_interval": 45, "check_updates": False,
+                      "hint": "1:00:00"})
+    try:
+        root, app = env.make()
+        try:
+            pump(root, 1.3)                       # the auto loop looks twice a second
+            check("the switch is on again", (app.auto_var.get(), app.ctl.auto_enabled),
+                  (True, True))
+            check("...at its interval", (app.interval_var.get(), app.ctl.auto_interval), (45, 45))
+            check("no film: no check, and nothing opened to listen",
+                  (steps, monitors), ([], []))
+            check("...and no word of checking", app.status_lbl.cget("text"), "")
+            check("a place in a film that is not there is dropped", app.hint_var.get(), "")
+            app._save_config()
+            check("it is saved", json.loads(env.config.read_text()).get("auto"), True)
+            app.auto_var.set(False)
+            app._on_auto_toggle()
+            check("switched off, that is saved too",
+                  json.loads(env.config.read_text()).get("auto"), False)
+        finally:
+            app._on_close()
+            drop_afters(root)
+        env.write_config({"auto": True, "check_updates": False, "hint": "1:00:00",
+                          "video_path": str(env.film)})
+        root, app = env.make()
+        try:
+            check("with its film, the place is restored and shown",
+                  (app.hint_var.get(), app.sync_btn.cget("text")),
+                  ("1:00:00", "Sync near 1:00:00"))
+        finally:
+            app._on_close()
+            drop_afters(root)
+    finally:
+        controller.SyncController.auto_step = real_step
+        controller.SyncController._loopback = real_loop
+
+
 def poll_and_close(env, root, app):
     """item 14."""
     from ui import shell
@@ -2076,6 +2510,13 @@ def with_display(env):
         phase("config written", config_written, env, root, app)
         phase("window titles", titles, env, root, app)
         phase("Stage 4b regressions", regressions, env, root, app)
+        phase("lines gone out of date", stale_lines, env, root, app)
+        phase("the hint beside Sync", hint_beside_sync, env, root, app)
+        phase("a sync can be stopped", sync_can_be_stopped, env, root, app)
+        phase("the player kept while in use", player_kept, env, root, app)
+        phase("keys in dialogs", dialog_keys, env, root, app)
+        phase("held in step", held_in_step, env, root, app)
+        phase("a small screen", small_screen, env, root, app)
         check("the stream swap stand-in saw the pause", env.swaps[:1], [True])
     finally:
         if not app._closing:
@@ -2087,6 +2528,7 @@ def with_display(env):
             pass
         drop_afters(root)
     phase("a film that cannot be reopened", failed_restore, env)
+    phase("Keep in sync automatically across a restart", auto_restored, env)
     check("no unexpected message boxes",
           [b for b in env.boxes if "VLC could not start" not in str(b[2])], [])
     check("Tk callback and thread errors", env.errors, [])

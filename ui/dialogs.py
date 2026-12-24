@@ -37,10 +37,10 @@ DEFAULT_MIC = "Default microphone"     # the mic pick that means mic_name=None
 SCROLL_STEP = 20                       # design px: Settings' scroll unit, wheel and focus alike
 # Settings' Pause with the stream: controller.WATCH_RULES, slowest first
 WATCH_RULE_LABELS = {
-    "steady": "Steady - few false pauses, can miss stops",
+    "steady": "Steady - surest, slowest to notice a stop",
     "balanced": "Balanced - about a second",
     "fast": "Fast - under a second",
-    "instant": "Instant - at once, stutters with talk-over",
+    "instant": "Instant - at once, more false pauses",
 }
 
 
@@ -136,14 +136,15 @@ class _Dialog:
             pass
 
     def _screen_bounds(self):
-        """(x0, y0, x1, y1) of the display holding app.root, or None when
-        root sits outside Tk's primary-monitor bounds and the platform has
-        no monitor query."""
+        """(x0, y0, x1, y1) of the display holding app.root - on Windows
+        without its taskbar, which a dialog's last row would sit under - or
+        None when root sits outside Tk's primary-monitor bounds and the
+        platform has no monitor query."""
         win, root = self.win, self.app.root
         if sys.platform == "win32":
             try:
                 import windowctl
-                rect = windowctl.monitor_rect(int(root.frame(), 16))
+                rect = windowctl.work_area(int(root.frame(), 16))
                 if rect and rect[2] > 0 and rect[3] > 0:
                     mx, my, mw, mh = rect
                     return mx, my, mx + mw, my + mh
@@ -294,8 +295,8 @@ class SettingsDialog(_Dialog):
         # every control in the dialog carries the window's bindtag
         self._focus_seen = None
         win.bind("<FocusIn>", self._follow_focus, add="+")
-        win.protocol("WM_DELETE_WINDOW", self.done)
-        win.bind("<Escape>", lambda e: self.done())
+        win.protocol("WM_DELETE_WINDOW", self.dismiss)
+        win.bind("<Escape>", lambda e: self.dismiss())
         self._fit_scroll()
 
         self._show_built()
@@ -329,6 +330,12 @@ class SettingsDialog(_Dialog):
                 ("VLC app", "external", "Plays in your installed VLC's own window instead.")):
             widgets.Radio(sec, text, app.player_var, value, sub=sub, wrap=inner_w,
                           command=app._apply_player_choice).pack(anchor="w", pady=(px(gap), 0))
+        # why the player stayed as it was, under the choice that went back
+        self.player_note = _label(sec, "", 12, fg=theme.WARN, wrap=inner_w)
+
+    def set_player_note(self, text):
+        self.player_note.config(text=text)
+        _show(self.player_note, bool(text), anchor="w", pady=(theme.px(6), 0))
 
     def _build_syncing(self, sec, gap, inner_w):
         app, px = self.app, theme.px
@@ -468,7 +475,10 @@ class SettingsDialog(_Dialog):
         try:
             self.win.update_idletasks()
             h = self._inner.winfo_reqheight()
-            room = (self.win.winfo_screenheight() - theme.px(80)
+            bounds = self._screen_bounds()
+            screen = (bounds[3] - bounds[1] if bounds is not None
+                      else self.win.winfo_screenheight())
+            room = (screen - theme.px(80)
                     - self._footer.winfo_reqheight() - theme.px(self.GAP + self.PAD_Y))
         except tk.TclError:
             return
@@ -586,10 +596,16 @@ class SettingsDialog(_Dialog):
         hint = self._check_hint(show)
         if hint is None:
             return False
-        if hint != self.app.hint_var.get():
-            self.app.hint_var.set(hint)
-            self.app._save_config()
+        self.app._set_hint(hint)         # saved, and shown beside Sync
         return True
+
+    def hint_changed(self, was, now):
+        """The app changed the hint itself: a sync that was running found
+        the stream, so the place to look near is done with. A field being
+        typed in is left alone; one still showing the old hint would put it
+        back on Done."""
+        if self.hint_text.get().strip() == was:
+            self.hint_text.set(now)
 
     def _apply_interval(self, show=False):
         if self._closed:
@@ -626,8 +642,18 @@ class SettingsDialog(_Dialog):
         return True
 
     def done(self):
+        """The Done button: a field in error keeps the dialog open."""
         if self.apply():
             self.close()
+
+    def dismiss(self):
+        """Esc and the close box: the dialog always closes. What is valid is
+        applied, as with Done; a field in error leaves its setting as it
+        was."""
+        self._apply_hint()
+        self._apply_interval()
+        self.app._save_config()
+        self.close()
 
     # --- the stream row and the app's updates ------------------------------
 

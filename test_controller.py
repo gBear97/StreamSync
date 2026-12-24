@@ -1345,7 +1345,8 @@ def test_watch_pauses_and_resumes():
     assert not player.playing, "the film played on after the stream paused"
     assert not [e for e in got if e[0] == "swap"], \
         "the stream's window came forward before the pause had lasted"
-    assert [e[2] for e in got if e[0] == "watch"] == ["Stream paused"]
+    # not "Stream paused": all it knows is that it cannot hear the film there
+    assert [e[2] for e in got if e[0] == "watch"] == ["Paused - can't hear the film in the stream"]
     took = player.anchor[1] - paused_at["t"]
     assert took <= 0.35, f"balanced paused {took:.2f} s after the stream did"
     watch(ctl, clock, 10.0, state=state)           # the streamer is away a while
