@@ -323,10 +323,12 @@ def check_viewer_cannot_drop_the_host(url):
 
     # a relay that does pass such a frame on (every one before this): read, not fatal
     frames = [json.dumps({"type": "verified", "note": "\u00e9" * 200000}),
+              # the most a relay can make of a frame it took: six times MAX_MSG
+              json.dumps({"type": "longest", "note": "\x7f" * (session.MAX_MSG - 40)}),
               json.dumps({"type": "after"}),
               json.dumps({"type": "huge", "note": "x" * session.MAX_FRAME}),
               json.dumps({"type": "never"})]
-    assert session.MAX_MSG < len(frames[0]) < session.MAX_FRAME
+    assert session.MAX_MSG < len(frames[0]) < len(frames[1]) < session.MAX_FRAME
 
     def old_relay(ws):
         try:
@@ -341,9 +343,9 @@ def check_viewer_cannot_drop_the_host(url):
         try:
             inbox = queue.Queue()
             link = session.Link(f"ws://127.0.0.1:{server.socket.getsockname()[1]}", inbox)
-            seen = [inbox.get(timeout=5)["type"] for _ in range(3)]
+            seen = [inbox.get(timeout=5)["type"] for _ in range(4)]
             # ...but not without limit: a frame over MAX_FRAME still ends the connection
-            assert seen == ["verified", "after", "_closed"], seen
+            assert seen == ["verified", "longest", "after", "_closed"], seen
             link.close()
         finally:
             server.shutdown()
