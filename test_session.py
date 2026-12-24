@@ -317,8 +317,11 @@ def check_unit_regressions():
                 return False
 
             def record(self, numframes):
-                time.sleep(0.005)
+                # four times as fast as it plays, by the clock: a sleep of
+                # 5 ms a block can take 40 on a Mac, and was then slower than
+                # it plays, which is a recording with gaps
                 self.n += numframes
+                time.sleep(max(0.0, self.t0 + self.n / (4.0 * SR) - time.perf_counter()))
                 return np.zeros(numframes, np.float32)
 
         pre_mon = real_mon("mic", None, sr=SR, keep=30,
