@@ -9,7 +9,7 @@ Run:  python relay_server.py [--port 8765] [--host 127.0.0.1]
 --host 127.0.0.1 listens to this computer alone - all a tunnel on the same
 computer needs, and no firewall asks about it. StreamSync's Watch party
 runs this same relay inside the app that way (hosting.LocalRelay).
-It's a single asyncio process; thousands of viewers per instance is fine
+It's a single asyncio process; MAX_CONNS people on one instance is fine
 because traffic is a few small messages per second per room, and fan-out
 never waits on any one viewer: a slow connection drops its own messages
 instead of stalling the room.
@@ -34,6 +34,8 @@ MAX_MSG = 512 * 1024          # largest single frame (film fingerprint chunk)
 MAX_VIEWER_MSG = 4096         # ...and the largest a viewer has for the host (a verification
                               # result is a few dozen bytes): it is written out again for the
                               # host, and can leave up to three times the size it came in at
+MAX_VIEWER_MSGS = 100         # ...and the most of them: a viewer has one verdict to give,
+                              # and one that keeps on talking is cut off
 MAX_VIEWERS = 5000
 MAX_ROOMS = 10000
 MAX_CONNS = 2000              # server-wide active connection cap
@@ -182,6 +184,7 @@ async def handle(ws, grace=HOST_GRACE, state=None,
     state.conns += 1
     role, room = None, None
     auth_fails = 0
+    told, heard = set(), 0      # what it has told the host, and its messages so far (not a host's)
     handshake_deadline = time.monotonic() + handshake_timeout
     try:
         while True:
@@ -196,12 +199,20 @@ async def handle(ws, grace=HOST_GRACE, state=None,
             except (websockets.ConnectionClosed, asyncio.TimeoutError):
                 break
 
+            # Counted before anything is made of it: a frame that was not a
+            # JSON object was passed over uncounted, and 280,000 of them in
+            # four seconds held an honest viewer's states up by 0.8 s.
             raw_size = _raw_bytes(raw)
-            if raw_size > MAX_MSG:
+            if role != "host":
+                heard += 1
+                if heard > MAX_VIEWER_MSGS:
+                    drop(ws, state)
+                    break
+            if raw_size > (MAX_VIEWER_MSG if role == "viewer" else MAX_MSG):
                 continue
             try:
                 msg = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(msg, dict):
                 continue
@@ -306,8 +317,11 @@ async def handle(ws, grace=HOST_GRACE, state=None,
             elif role == "viewer" and room is not None:
                 if state.rooms.get(room.code) is not room:
                     break
-                # viewer -> host only (verification results, hellos)
-                if t in ("verified", "hello") and raw_size <= MAX_VIEWER_MSG:
+                # viewer -> host only (verification results, hellos), and
+                # each once: one viewer sending verdicts without end put
+                # 6,700 lines a second into the host's window
+                if t in ("verified", "hello") and t not in told:
+                    told.add(t)
                     await send(room.host, msg | {"viewers": len(room.viewers)})
     finally:
         state.conns -= 1

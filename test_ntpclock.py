@@ -15,6 +15,7 @@ import socket
 import struct
 import threading
 import time
+import types
 
 import ntpclock
 
@@ -277,6 +278,62 @@ def shared_clock():
     print("SharedClock.resync_every: survives errors, updates, and stops cleanly")
 
 
+def resync_keeps_the_better_clock():
+    """A resync used to replace the clock whatever it was worth: one made
+    over a busy uplink moved a good clock 60 ms, all at once."""
+    real_time, now = ntpclock.time, [5000.0]
+    ntpclock.time = types.SimpleNamespace(perf_counter=lambda: now[0], time=lambda: 1.7e9 + now[0],
+                                          monotonic=lambda: now[0])
+    try:
+        answer = [(1000.002, 0.020)]
+        clk = ntpclock.SharedClock(query=lambda server: answer[0])
+        clk.sync()
+        now[0] += 600.0
+        answer[0] = (1000.060, 0.160)           # 80 ms at best, against 10 and 30 of drift
+        assert clk.sync() == 1000.002 and clk.uncertainty == 0.010, clk.offset
+        assert clk.utc() == now[0] + 1000.002
+
+        # one as good as the clock has become is taken, a little at a time
+        answer[0] = (1000.032, 0.060)
+        assert clk.sync() == 1000.032 and clk.uncertainty == 0.030
+        t0 = now[0]
+        assert abs(clk.perf_to_utc(t0) - t0 - 1000.002) < 1e-9, "the clock stepped"
+        assert abs(clk.perf_to_utc(t0 - 5.0) - t0 + 5.0 - 1000.002) < 1e-9, "the past moved"
+        half = 0.015 / ntpclock.SLEW
+        assert abs(clk.perf_to_utc(t0 + half) - t0 - half - 1000.017) < 1e-6
+        for ahead in (-3.0, 1.0, half, 10 * half):
+            perf = t0 + ahead
+            assert abs(clk.utc_to_perf(clk.perf_to_utc(perf)) - perf) < 1e-8, ahead
+        assert abs(clk.perf_to_utc(t0 + 10 * half) - t0 - 10 * half - 1000.032) < 1e-9
+
+        # a clock that is wrong - the machine slept, and perf_counter() with
+        # it - is put right by any measurement that says so, and at once
+        now[0] += 1000.0
+        answer[0] = (4600.0, 0.300)
+        assert clk.sync() == 4600.0 and clk.utc() == now[0] + 4600.0
+        assert clk.uncertainty == 0.150
+
+        # ...unless a viewer has found the host's clock by it since (session
+        # ._hear_clock): what it runs by is that the clock does not jump
+        clk.steady = True
+        answer[0] = (1000.0, 0.020)
+        assert clk.sync() == 4600.0 and clk.utc() == now[0] + 4600.0
+        answer[0] = (4600.1, 0.020)
+        assert clk.sync() == 4600.1, "a steady clock is still corrected, gradually"
+
+        # the relay's clock, good to half a second, gives way to a real one
+        clk = ntpclock.SharedClock(query=lambda server: answer[0])
+        assert clk.correct(1000.4, 0.55) and clk.synced and clk.utc() == now[0] + 1000.4
+        answer[0] = (1000.0, 0.040)
+        clk.sync()
+        now[0] += 0.5 / ntpclock.SLEW
+        assert abs(clk.utc() - now[0] - 1000.0) < 1e-6
+    finally:
+        ntpclock.time = real_time
+    print("SharedClock: a worse resync is not taken, a better one is moved to gradually, "
+          "a wrong clock is put right at once")
+
+
 def multi_address_timeout_budget():
     # _order_addrs deduplicates and interleaves address families
     raw = [
@@ -348,6 +405,7 @@ def main():
     ipv6_support()
     multi_address_timeout_budget()
     shared_clock()
+    resync_keeps_the_better_clock()
     print("NTPCLOCK TEST PASSED")
 
 

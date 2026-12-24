@@ -487,7 +487,10 @@ Under the hood: both ends sync to internet time (NTP) so "position X at
 time T" means the same instant everywhere - machine clocks are often
 off by hundreds of milliseconds (this machine: 404 ms). The correction
 is re-measured every 10 minutes and is immune to the OS stepping its own
-clock mid-film. The host broadcasts a delay hint that applies
+clock mid-film. On a network that blocks internet time (UDP port 123)
+they go by the relay's clock instead, good to half a second, and a viewer
+checks the host's clock against its own by when the host's voice arrives.
+The host broadcasts a delay hint that applies
 immediately; each viewer's client then refines it automatically by
 finding the host's voice fingerprints in their own incoming stream
 audio - to within about 10 ms, well below the fingerprints' 250 ms
@@ -556,8 +559,8 @@ tell: a certificate that did not verify, say, or a tunnel answering
 HTTP 502, which means the relay behind it is not running.
 
 **On a server.** For a relay that is always there, run it on a machine
-both sides can reach - a $5 VPS or small AWS instance serves thousands
-of viewers (traffic is a few tiny messages per second per room, and a
+both sides can reach - a $5 VPS or small AWS instance serves up to 2,000
+people at once (traffic is a few tiny messages per second per room, and a
 slow viewer never holds up the others). On that machine:
 
 1. Install Python 3 (on Debian or Ubuntu, `python3-venv` as well; on

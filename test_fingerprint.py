@@ -2,8 +2,9 @@
 
 Covers: hash robustness across re-encodes, rejection of wrong media,
 verify_media offset detection, stream-delay measurement from chunked
-voice fingerprints, the viewer's measure loop, and the listen-mode
-host's pause bookkeeping.
+voice fingerprints, what a quiet microphone and the viewer's own film do
+to it, the viewer's measure loop, and the listen-mode host's pause
+bookkeeping.
 
 Delays and offsets are deliberately NOT multiples of the 250 ms
 fingerprint hop: the first version of this test used 7.25 s, which the
@@ -11,11 +12,13 @@ hop-quantized alignment of the time happened to hit exactly, and so it
 never saw errors of up to 125 ms everywhere else.
 """
 
+import collections
 import os
 import queue
 import subprocess
 import tempfile
 import time
+import types
 import wave
 
 import numpy as np
@@ -206,10 +209,176 @@ def main():
     assert not playing and abs(pos - 130.0) < 0.01, (pos, playing)
     print("timeline math: delayed pause lands correctly")
 
+    quiet_microphone()
+    the_viewers_own_film()
     listen_mode_pause()
     measure_loop()
 
     print("FINGERPRINT TEST PASSED")
+
+
+def host_blocks(mic, quiet=True):
+    """A voice buffer of what a host whose microphone heard `mic`, from UTC
+    0, sends: with quiet=False, as hosts up to 2.0.11 did."""
+    levels, buf = collections.deque(maxlen=1200), session.VoiceBuffer()
+    span = int((session.VOICE_CHUNK + fingerprint.FP_WIN) * SR)
+    for i in range(0, len(mic) - span, int(session.VOICE_CHUNK * SR)):
+        words = fingerprint.fingerprint_samples(mic[i:i + span], SR)[:16]
+        if quiet:
+            words = session.quiet_words(words, mic[i:i + span], SR, levels)
+        buf.add(i / SR, words)
+    return buf
+
+
+def quiet_microphone():
+    """A host who says nothing, over a stream full of the film's sound. The
+    hiss of the microphone is noise, and noise fits something somewhere: one
+    probe in six passed as a delay, and one alone moved the film seconds."""
+    rng = np.random.default_rng(8)
+    hiss = (0.001 * rng.standard_normal(200 * SR)).astype(np.float32)
+    film = synth(200, seed=21)
+    old, new = host_blocks(hiss, quiet=False), host_blocks(hiss)
+    assert not any(w.any() for _, w in new.blocks), "the hiss was sent as a voice"
+
+    def passed(buf, probe, t0):
+        """The thresholds alone, as measure_delay had them."""
+        ref, _, _ = buf.timeline(t0 - session.MEASURE_LOOKBACK, t0 + 11.0)
+        _, ber, median = fingerprint.fine_align(ref, probe, SR)
+        return ber <= fingerprint.DELAY_BER and median - ber >= fingerprint.DELAY_MARGIN
+
+    false = 0
+    for t0 in np.arange(95.0, 185.0, 3.0):
+        probe = film[int((t0 - 8.3) * SR):int((t0 + 1.7) * SR)]
+        false += passed(old, probe, t0)
+        for buf in (old, new):
+            d = session.measure_delay(buf, probe, SR, t0)
+            assert d is None, f"measured {d:.2f} s from a microphone's hiss"
+    assert false >= 2, f"only {false} of 30: this no longer tests anything"
+    print(f"quiet microphone: no delay measured from its hiss ({false} of 30 probes "
+          "passed the thresholds alone)")
+
+    # talking half the time over the film as loud, and quiet between: only
+    # the words said count, so most probes still measure
+    voice = synth(200, seed=33)
+    talks = np.repeat(rng.uniform(size=50) < 0.5, 4 * SR)[:len(voice)]
+    voice = voice * talks / np.sqrt(np.mean(voice ** 2)) * 0.1
+    film = film / np.sqrt(np.mean(film ** 2)) * 0.1
+    old, new = host_blocks(voice + hiss, quiet=False), host_blocks(voice + hiss)
+    right = {"old": 0, "new": 0}
+    for t0 in np.arange(95.0, 185.0, 3.0):
+        i = int((t0 - 8.31) * SR)
+        for who, buf in (("old", old), ("new", new)):
+            d = session.measure_delay(buf, (voice + film)[i:i + 10 * SR], SR, t0)
+            assert d is None or abs(d - 8.31) < 0.1, (who, t0, d)
+            right[who] += d is not None
+    print(f"half the time talking over the film: {right['new']} of 30 probes measure, "
+          f"{right['old']} with a host that sends its hiss")
+    assert right["new"] > right["old"] and right["new"] >= 15, right
+
+    # a voice that never pauses, compressed flat, is not taken for hiss
+    flat = np.sign(voice := synth(60, seed=5)) * np.abs(voice) ** 0.2 * 0.1
+    levels = collections.deque(maxlen=1200)
+    words = fingerprint.fingerprint_samples(flat, SR)
+    assert (session.quiet_words(words, flat, SR, levels) != 0).mean() > 0.95
+
+    # nor is one through a microphone turned low, at -52 dBFS over a hiss at
+    # -60: judged by an absolute floor, nine words in ten of it were
+    loud = voice * np.interp(np.arange(len(voice)) / SR, np.arange(0, 61, 0.4),
+                             rng.uniform(0.15, 1.0, 153))       # it rises and falls
+    loud = loud / np.sqrt(np.mean(loud ** 2))
+    for level, noise in ((0.0025, 0.001), (0.0025, 0.0002), (0.01, 0.002)):
+        faint = (level * loud + noise * rng.standard_normal(len(loud))).astype(np.float32)
+        levels = collections.deque(maxlen=1200)
+        words = fingerprint.fingerprint_samples(faint, SR)
+        kept = (session.quiet_words(words, faint, SR, levels) != 0).mean()
+        assert kept > 0.8, f"{1 - kept:.0%} of a voice at {level} sent as silence"
+
+    # a murmur between shouts and silences is a voice, not the hiss
+    part = np.repeat(np.tile([1.0, 0.15, 0.0], 4), 5 * SR)[:len(voice)]
+    x = (0.3 * voice * part + 0.001 * rng.standard_normal(len(voice))).astype(np.float32)
+    words = fingerprint.fingerprint_samples(x, SR)
+    kept = session.quiet_words(words, x, SR, collections.deque(maxlen=1200)) != 0
+    at = part[np.arange(len(words)) * SR // 4 + SR // 2]
+    assert kept[at == 0.15].mean() > 0.9 and kept[at == 0.0].mean() < 0.3, \
+        (kept[at == 0.15].mean(), kept[at == 0.0].mean())
+
+
+def the_viewers_own_film():
+    """The host's microphone hears the film, and the viewer's film has its
+    sound on: the two align at the delay the film was placed by, right or
+    wrong. Measured through ViewerSession._measure, own film and all."""
+    voice, film = synth(260, seed=33), synth(260, seed=21)
+    t0, sec = 150.0, lambda t: int(t * SR)
+    words = np.concatenate([fingerprint.fingerprint_samples(
+        film[i:i + 4 * SR + SR // 2], SR)[:16] for i in range(0, 250 * SR, 4 * SR)])
+    real_time, now = session.time, [0.0]
+    session.time = types.SimpleNamespace(perf_counter=lambda: now[0])
+
+    class Clock:
+        def perf_to_utc(self, perf):
+            return perf
+
+    def viewer(mic, own, back=None):
+        """One holding the host's voice, its own film `own` seconds behind;
+        the host's went back to `back[1]` at `back[0]`."""
+        v = session.ViewerSession("ws://unused", "ROOM", None,
+                                  types.SimpleNamespace(_muted=False), queue.Queue())
+        v.clock, v._film_words, v.voice = Clock(), words, host_blocks(mic)
+        v.timeline.add({"pos": 0.0, "utc": 0.0, "playing": True, "default_delay": own})
+        if back is not None:
+            v.timeline.add({"pos": back[1], "utc": back[0], "playing": True})
+        v._own.extend((float(t), own) for t in range(80, 260))
+        return v
+
+    def measure(v, probe, at):
+        now[0] = at + 15.0
+        return v._measure(probe, SR, at)
+
+    try:
+        mic = voice + 0.6 * film
+        heard = lambda x, d, at=t0: x[sec(at - d):sec(at - d) + 10 * SR]
+        probe = 0.5 * heard(voice, 7.0) + heard(film, 10.0)
+        d = session.measure_delay(host_blocks(mic), probe, SR, t0)
+        assert d is not None and abs(d - 10.0) < 0.05, f"{d}: this no longer tests anything"
+        v = viewer(mic, 10.0)
+        assert v._host_hears_film() is True
+        d = measure(v, probe, t0)
+        assert abs(d - 7.0) < 0.05, f"measured {d}, the viewer's own film"
+        d = measure(v, 1.05 * heard(voice, 7.0) + heard(film, 10.0), t0)
+        assert abs(d - 7.0) < 0.05 and not d.clear, \
+            "the film came near, so this does not stand alone"
+        # the stream where the film is: that is measured too, by the voice
+        d = measure(v, 0.8 * heard(voice, 10.0) + heard(film, 10.0), t0)
+        assert d is not None and abs(d - 10.0) < 0.05, d
+        # the stream silent: the film alone says nothing
+        assert measure(v, heard(film, 10.0), t0) is None
+        # the film moved while it was recorded: there is no telling
+        v._own.append((t0 + 5.0, 9.7))
+        assert measure(v, probe, t0) is None
+
+        # a host on headphones: the film is not in the voice, nothing to doubt
+        v = viewer(voice, 10.0)
+        now[0] = t0 + 15.0
+        assert v._host_hears_film() is False
+        d = measure(v, 0.5 * heard(voice, 7.0) + heard(film, 10.0), t0)
+        assert d is not None and abs(d - 7.0) < 0.05, d
+
+        # The host goes back 40 s to see a scene again, the viewer's film
+        # where it belongs. The film then fits the host's words of 40 s
+        # before as well: taken for the stream, it threw viewers 40 s off.
+        track = np.concatenate([film[:130 * SR], film[90 * SR:]])[:len(film)]
+        for talk, least in ((1.0, 4), (0.0, 0)):        # ...talking on, or watching it in silence
+            told = voice * np.where(np.arange(len(voice)) < 125 * SR, 1.0, talk).astype(np.float32)
+            v, right = viewer(told + 0.6 * track, 9.9, back=(130.0, 90.0)), 0
+            for at in np.arange(144.0, 176.0, 4.0):
+                d = measure(v, 0.6 * heard(told, 9.9, at) + heard(track, 9.9, at), at)
+                assert d is None or abs(d - 9.9) < 0.1, f"measured {d:.1f}, a scene seen twice"
+                right += d is not None
+            assert right >= least, right
+    finally:
+        session.time = real_time
+    print("viewer's own film: not taken for the stream, wherever it is, nor when the "
+          "host plays a scene again; the stream is measured beside it")
 
 
 def listen_mode_pause():
@@ -272,9 +441,10 @@ def measure_loop():
     delay cannot align (3b). The loop has to wait VOICE_SETTLE first -
     and, if the viewer leaves meanwhile, not measure at all.
 
-    A young viewer's look-back stops at the voice it holds (3c), so a
-    stream further behind than that can only align by chance - and does,
-    now and then. Such a measurement is used only once a second agrees.
+    A measurement can be a chance alignment - a young viewer's look-back
+    stops at the voice it holds (3c), and a stream further behind than that
+    can align no other way - so one is used only once a second agrees. Until
+    then the probes follow straight on, each from where the last ended.
     """
     settle = 0.3
     saved = {k: getattr(session, k, None) for k in
@@ -285,21 +455,24 @@ def measure_loop():
         def perf_to_utc(self, perf):
             return perf         # the fake probes are dated in UTC already
 
-    def run(probes, leave=None, results=(), held_from=None):
+    def run(probes, leave=None, results=(), held_from=None, before=None):
         """A viewer's measure loop over probes heard from each UTC in
-        `probes`, measure_delay returning `results` in turn (then None).
+        `probes`, measure_delay returning `results` in turn (then None);
+        ("late", d) is None as the probe ends and d once the voice settled.
         The viewer holds host voice from UTC `held_from` on, and leaves as
         probe `leave` ends. Returns, per measurement: seconds after its
-        probe ended ("dt"), the probe's UTC ("t0"), the viewer's delay
+        probe ended, each time asked ("dt"), the probe's UTC ("t0"), the viewer's delay
         after it ("delay"), and whether the next probe went straight on
-        from the audio after it, with no pause ("follow")."""
+        from the audio after it, with no pause ("follow"). `before`: what
+        the audio before a probe measures at, if the monitor still has it."""
         viewer = session.ViewerSession("ws://unused", "ROOM", None, None,
                                        queue.Queue())
         viewer.clock = UtcClock()
         if held_from is not None:
             viewer.voice.add(held_from, np.zeros(16, np.uint16))
         probes, results = list(probes), list(results)
-        ended, measured = [], []
+        ended, measured, late = [], [], []
+        viewer._arrivals.extend([-0.2] * 3)     # its voice comes evenly
         paused = [False]
         settle_or_pause = viewer.stop_flag.wait
 
@@ -316,8 +489,15 @@ def measure_loop():
                 return "now"
 
             def capture_span(self, seconds, start=None):
+                n = int(seconds * SR)
+                if self.end is not None and start == self.end - 2 * n:
+                    if before is None:
+                        raise RuntimeError("The recording had a gap.")
+                    results.insert(0, before)
+                    return np.zeros(n, np.float32), SR, start / SR + 1000.0, start
                 if measured:
-                    measured[-1]["delay"] = viewer.delay
+                    measured[-1]["delay"] = (None if viewer.delay is None
+                                             else round(viewer.delay, 6))
                     measured[-1]["follow"] = (start == self.end
                                               and not paused[0])
                 if not probes:
@@ -335,11 +515,20 @@ def measure_loop():
             def stop(self):
                 pass
 
-        def measure(voice_buf, samples, sr, probe_t0):
-            measured.append({"dt": time.perf_counter() - ended[-1],
-                             "t0": probe_t0})
+        def measure(voice_buf, samples, sr, probe_t0, own=None, probe=None, **kw):
+            if measured and probe_t0 == measured[-1]["t0"] - session.MEASURE_SECONDS:
+                return results.pop(0)           # the audio before it
+            dt = time.perf_counter() - ended[-1]
             paused[0] = False
-            return results.pop(0) if results else None
+            if measured and measured[-1]["t0"] == probe_t0:
+                measured[-1]["dt"].append(dt)
+                return late.pop() if late else None
+            measured.append({"dt": [dt], "t0": probe_t0})
+            d = results.pop(0) if results else None
+            if isinstance(d, tuple):            # ("late", d): only once the voice is in
+                late.append(d[1])
+                return None
+            return d
 
         session.audio_capture.AudioMonitor = lambda *a, **kw: Monitor()
         session.measure_delay = measure
@@ -352,24 +541,25 @@ def measure_loop():
         session.MEASURE_INTERVAL = session.MEASURE_SECONDS + settle
         measured = run([1020.0, 1045.0, 1070.0])
         assert [m["t0"] for m in measured] == [1020.0, 1045.0, 1070.0], measured
-        dt = min(m["dt"] for m in measured)
-        assert dt > 0.8 * settle, measured
-        print(f"measure loop: measures {dt:.2f} s after each probe ends "
-              f"(VOICE_SETTLE {settle} s here)")
+        assert all(len(m["dt"]) == 2 for m in measured), measured
+        first, dt = (min(m["dt"][i] for m in measured) for i in (0, 1))
+        assert first < 0.8 * settle < dt, measured
+        print(f"measure loop: measures as each probe ends, and if that finds nothing "
+              f"again {dt:.2f} s after (VOICE_SETTLE {settle} s here)")
         measured = run([1020.0, 1045.0], leave=1)
-        assert [m["t0"] for m in measured] == [1020.0], measured
+        assert [(m["t0"], len(m["dt"])) for m in measured] == [(1020.0, 2), (1045.0, 1)], measured
         print("measure loop: a viewer who leaves while the voice settles "
-              "does not measure")
+              "does not measure again")
+        m = run([1020.0, 1030.0, 1040.0], results=[("late", 2.0), 2.02, 2.0])
+        assert [(x["delay"], len(x["dt"])) for x in m] == [(None, 2), (2.01, 1), (2.0, 1)], m
 
         # A viewer who joined at UTC 1000, 45 s behind the host, holds
         # none of the voice its probes heard. A chance alignment (0.6 s)
         # is not used: the next probe follows straight on, and its own
         # measurement disagrees - and so waits for a third that agrees.
-        # (Used outright, 0.6 s would have taken seven more 25 s rounds
-        # of the moving average to get within 5 s of the truth.)
         m = run([1020.0, 1030.0, 1040.0], results=[0.6, 45.0, 45.02],
                 held_from=1000.0)
-        assert [x["delay"] for x in m] == [None, None, 45.02], m
+        assert [x["delay"] for x in m] == [None, None, 45.01], m
         assert [x["follow"] for x in m] == [True, True, False], m
         print("measure loop: a young viewer's chance alignment is not used; "
               "two measurements that agree are")
@@ -378,31 +568,61 @@ def measure_loop():
         # a chance alignment after that does not drag it off
         m = run([1020.0, 1030.0, 1055.0, 1065.0],
                 results=[2.07, 2.09, 38.4, 2.1], held_from=1000.0)
-        assert [x["delay"] for x in m] == [
-            None, 2.09, 2.09, 0.7 * 2.09 + 0.3 * 2.1], m
+        assert [x["delay"] for x in m] == [None, 2.08, 2.08, 2.09], m
         assert [x["follow"] for x in m] == [True, False, True, False], m
-        print("measure loop: a young viewer's delay is used from the second "
-              "probe, and a later chance alignment is not averaged in")
+        print("measure loop: a delay is used from the second probe, and a "
+              "later chance alignment is not averaged in")
 
-        # Agreeing means within MEASURE_AGREE, 0.5 s. Two readings of one
-        # delay differ by tens of ms here, and by more on a real stream:
-        # 0.3 s apart must agree. The wider it is, the likelier two chance
-        # alignments agree: 0.7 s apart must not.
-        m = run([1020.0, 1030.0, 1040.0], results=[2.07, 2.77, 3.07],
+        # One that stands clear of every other place is a viewer's first
+        # delay by itself: a host who seldom talks gives a second minutes
+        # later. It moves nothing once there is a delay.
+        def clear(d):
+            d = session.Delay(d)
+            d.clear = True
+            return d
+        m = run([1020.0, 1030.0, 1040.0, 1050.0], results=[clear(7.0), clear(38.4), 7.1, 7.0],
                 held_from=1000.0)
-        assert [x["delay"] for x in m] == [None, None, 3.07], m
-        assert [x["follow"] for x in m] == [True, True, False], m
-        print("measure loop: a young viewer's measurements 0.3 s apart "
-              "agree, 0.7 s apart do not")
+        assert [x["delay"] for x in m] == [7.0, 7.0, 7.05, 7.0], m
+        assert [x["follow"] for x in m] == [True, True, False, False], m
+        print("measure loop: a first delay that stands clear is used by itself, "
+              "a change never is")
 
-        # once the voice held spans the whole look-back, a measurement is
-        # used outright, as in v1.0.7 - whatever came before it. (Joined
-        # at 999: the look-back from 1080 starts before that, from 1090
-        # it does not.)
-        m = run([1080.0, 1090.0], results=[30.0, 7.25], held_from=999.0)
-        assert [x["delay"] for x in m] == [None, 7.25], m
-        print("measure loop: with the full look-back held, a delay is used "
-              "at once")
+        # Agreeing means within MEASURE_AGREE, 0.12 s. Two readings of one
+        # delay differ by up to 0.05 s under a film as loud as the voice:
+        # 0.1 s apart must agree. The wider it is, the likelier two chance
+        # alignments agree: 0.2 s apart must not.
+        m = run([1020.0, 1030.0, 1040.0], results=[2.0, 2.2, 2.3],
+                held_from=1000.0)
+        assert [x["delay"] for x in m] == [None, None, 2.25], m
+        assert [x["follow"] for x in m] == [True, True, False], m
+        print("measure loop: measurements 0.1 s apart agree, 0.2 s apart do not")
+
+        # The same with the whole look-back held. A true change - a stream
+        # that stalled for 3 s - is taken whole as soon as two agree; 30% of
+        # it every 25 s left the film over a second out for a minute. One
+        # that says nothing changes nothing.
+        m = run([1100.0, 1110.0, 1135.0, 1160.0, 1170.0, 1180.0],
+                results=[7.25, 7.25, None, 10.25, None, 10.25], held_from=900.0)
+        assert [x["delay"] for x in m] == [None, 7.25, 7.25, 7.25, 7.25, 10.25], m
+        assert [x["follow"] for x in m] == [True, False, False, True, True, False], m
+        # ...and by one probe, if the sound before it says the same; the old
+        # delay there says only that the change is newer than that
+        for before, delays, follow in ((10.24, [None, 7.25, 10.245], [True, False, False]),
+                                       (7.25, [None, 7.25, 7.25], [True, False, True])):
+            m = run([1100.0, 1110.0, 1135.0], results=[7.25, 7.25, 10.25], held_from=900.0,
+                    before=before)
+            assert [x["delay"] for x in m] == delays, (before, m)
+            assert [x["follow"] for x in m] == follow, (before, m)
+        print("measure loop: a real change is taken whole, once two agree on it")
+
+        # the delay is the median of the last few that agree with the latest
+        v = session.ViewerSession("ws://unused", "ROOM", None, None, queue.Queue())
+        for d in (5.0, 5.04, 4.98, 5.01, 5.02, 5.0, 5.03, 5.06):
+            v._take_delay(d)
+        assert v._measured == [4.98, 5.01, 5.02, 5.0, 5.03, 5.06], v._measured
+        assert abs(v.delay - 5.015) < 1e-9, v.delay
+        assert not v._take_delay(30.0) and v._take_delay(5.02)
+        assert not v._take_delay(30.0), "a second chance alignment, minutes later"
     finally:
         for k, v in saved.items():
             setattr(session, k, v)

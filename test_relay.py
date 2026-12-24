@@ -271,6 +271,37 @@ def check_in_process_hardening():
                 assert vb.sent == [{"type": "error", "reason": "session full"}]
 
                 await va.close()
+
+                # 7. A viewer has one verdict to give, whatever it sends, and
+                # is cut off if it does not stop; the host hears nothing of it
+                relay_server.MAX_VIEWERS = 2
+                vc = FakeWS([json.dumps({"type": "join", "code": c7})])
+                tvc = asyncio.create_task(relay_server.handle(vc, state=state7))
+                await asyncio.sleep(0.02)
+                ha.sent.clear()
+                vc.q.put_nowait('{"type": "hello", "a": ' + "[" * 100000 + "]" * 100000 + "}")
+                for i in range(relay_server.MAX_VIEWER_MSGS + 50):
+                    vc.q.put_nowait(json.dumps({"type": "verified", "ok": bool(i % 2)}))
+                await asyncio.wait_for(tvc, timeout=5.0)
+                await asyncio.sleep(0.02)
+                assert vc.closed and ha.sent == [
+                    {"type": "verified", "ok": False, "viewers": 1},
+                    {"type": "viewers", "n": 0}], ha.sent
+
+                # ...nor is what is not a message at all passed over free: every
+                # frame counts, before it is read, joined or not
+                for frame in ("[1, 2, 3]", "not JSON", '{"type": 7}', "x" * 100000):
+                    for join in (True, False):
+                        vd = FakeWS([json.dumps({"type": "join", "code": c7})] if join else [])
+                        for _ in range(relay_server.MAX_VIEWER_MSGS + 5):
+                            vd.q.put_nowait(frame)
+                        await asyncio.wait_for(relay_server.handle(vd, state=state7), timeout=5.0)
+                        assert vd.q.qsize() >= 3, f"read on past the limit: {frame[:9]}"
+                # a host's are not counted: it has a whole party's to send
+                for i in range(3 * relay_server.MAX_VIEWER_MSGS):
+                    ha.q.put_nowait(json.dumps({"type": "state", "seq": i}))
+                await asyncio.sleep(0.1)
+                assert ha.q.empty() and not ha.closed and c7 in state7.rooms
                 await ha.close()
                 await asyncio.gather(ta, tva, return_exceptions=True)
             finally:
@@ -282,7 +313,8 @@ def check_in_process_hardening():
             relay_server.websockets.broadcast = real_bcast
 
     asyncio.run(scenario())
-    print("hardening: displaced host, end_room cleanup, cache cap, MAX_CONNS, handshake timeout, limits")
+    print("hardening: displaced host, end_room cleanup, cache cap, MAX_CONNS, handshake timeout, "
+          "limits, one verdict a viewer")
 
 
 def check_viewer_cannot_drop_the_host(url):

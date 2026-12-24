@@ -13,7 +13,9 @@ never steps and avoids Windows' 15.6 ms monotonic() quantization, so
 audio and player timestamps convert directly without jitter. Its rate is
 only as good as the machine's crystal (tens of ppm - a few hundred ms
 over a two-hour film), so sessions call resync_every() to re-measure
-periodically.
+periodically. A later measurement replaces the one in use only if it is
+the better of the two by then, and the change is made gradually: a party's
+films are placed by this clock, and a step in it is a jump in all of them.
 """
 
 import os
@@ -25,6 +27,13 @@ import time
 NTP_SERVERS = ["time.google.com", "pool.ntp.org", "time.windows.com"]
 NTP_EPOCH_DELTA = 2208988800  # seconds between 1900 (NTP) and 1970 (Unix)
 RESYNC_INTERVAL = 600.0
+DRIFT_PPM = 50e-6           # how fast a correction goes stale: a poor crystal's error
+# A correction moves to a new measurement this fast (0.2 ms a second), so that
+# a viewer's stream delay, measured against the same clock every 25 s, keeps
+# up with it. Further off than STEP_OVER it steps: that is not drift but a
+# machine that slept, whose perf_counter() may have stopped meanwhile.
+SLEW = 2e-4
+STEP_OVER = 1.0
 
 
 def _ntp_to_unix(sec, frac):
@@ -129,7 +138,28 @@ class SharedClock:
         self.offset = time.time() - time.perf_counter()   # until measured
         self.synced = False
         self.uncertainty = None
+        self._at = None             # perf_counter() of the measurement in use
+        # Set by a party's viewer once it keeps to the host's clock by what
+        # the host sends (session._hear_clock): a step here would then throw
+        # its film as far, and what it runs by is that the clock is even.
+        self.steady = False
         self._stop = threading.Event()
+
+    @property
+    def offset(self):
+        """What the clock is being corrected to: the measurement in use."""
+        return self._line[2]
+
+    @offset.setter
+    def offset(self, value):
+        self._line = (0.0, value, value)
+
+    def _offset_at(self, perf):
+        """The correction at a perf_counter() reading. _line is (perf when
+        the last change began, the correction then, the one it moves to)."""
+        since, start, goal = self._line
+        moved = SLEW * max(0.0, perf - since)
+        return start + max(-moved, min(moved, goal - start))
 
     def sync(self, samples=4):
         results = []
@@ -145,14 +175,37 @@ class SharedClock:
             raise OSError("No NTP server reachable - check the connection.")
         # the lowest-roundtrip sample has the least asymmetric-path error
         offset, rtt = min(results, key=lambda r: r[1])
-        self.offset = offset
-        self.uncertainty = rtt / 2
-        self.synced = True
-        return offset
+        self.correct(offset, rtt / 2)
+        return self.offset
+
+    def correct(self, offset, uncertainty):
+        """Take a measurement, good to +-uncertainty seconds, if it is better
+        than the one in use has become. Returns whether it was taken.
+
+        A resync used to replace the last whatever it was worth. Measured
+        over an uplink busy with the stream itself (180 ms roundtrips, all
+        of the wait on one side) it moved a good clock 60 ms off, and every
+        film with it. One that contradicts the clock is taken all the same:
+        no drift explains the two, so what is in use is wrong by now."""
+        now = time.perf_counter()
+        if not self.synced:
+            self.offset = offset
+        else:
+            stale = self.uncertainty + DRIFT_PPM * (now - self._at)
+            here = self._offset_at(now)
+            if uncertainty > stale and abs(offset - here) <= uncertainty + stale:
+                return False
+            if abs(offset - here) > STEP_OVER:
+                if self.steady:
+                    return False
+                here = offset
+            self._line = (now, here, offset)
+        self.uncertainty, self._at, self.synced = uncertainty, now, True
+        return True
 
     def resync_every(self, interval=RESYNC_INTERVAL):
-        """Re-measure in the background until stop(); a failed attempt
-        keeps the last good correction."""
+        """Re-measure in the background until stop(); a failed attempt, or a
+        worse measurement, keeps the last good correction."""
         def loop():
             while not self._stop.wait(interval):
                 try:
@@ -165,12 +218,14 @@ class SharedClock:
         self._stop.set()
 
     def utc(self):
-        return time.perf_counter() + self.offset
+        return self.perf_to_utc(time.perf_counter())
 
     def perf_to_utc(self, perf):
         """UTC of a time.perf_counter() reading - how audio and player
         timestamps, which are perf_counter-based, join the shared clock."""
-        return perf + self.offset
+        return perf + self._offset_at(perf)
 
     def utc_to_perf(self, utc):
-        return utc - self.offset
+        # the correction moves too slowly for the second look to be wrong by
+        # more than a nanosecond or so
+        return utc - self._offset_at(utc - self._offset_at(utc - self.offset))
