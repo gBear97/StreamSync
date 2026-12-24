@@ -197,16 +197,23 @@ Update a checkout with `git pull`.
    once it has started, so after the first sync the audio is usually
    already there and a sync starts searching immediately.)
    If the match is weak it listens longer - 12 s, then 18 s - before
-   giving up. A weak result is only ever used for the very first sync;
-   once the film has a position, a weak Resync leaves it where it is
-   and says so, rather than throwing it somewhere random.
+   giving up. Not found near a position you typed, or near where the film
+   is, it searches the whole film; and if the file has several
+   soundtracks (dubs, a commentary), it tries the others and stays with
+   the one the stream plays. On a long film that can take a few minutes:
+   **Stop** ends it and leaves the film alone. A weak result is only ever
+   used for the very first sync; once the film has a position, a weak
+   Resync leaves it where it is and says so, rather than throwing it
+   somewhere random. A stream that runs the film about 4% faster or
+   slower than your file (a 25 fps copy against a 24 fps one) can't be
+   kept in step, and the sync says that.
 
 The sync-state line under the buttons says what happened - **Synced**,
 **Weak match**, **No match**, or **Moved by hand** after you seek - and
 how long ago.
 
-**Resync** searches around where the film is now - mostly backwards,
-since a pause on the stream leaves your copy ahead.
+**Resync** searches around where the film is now first - mostly
+backwards, since a pause on the stream leaves your copy ahead.
 
 ### Player
 
@@ -214,7 +221,7 @@ Under **Settings > Player**:
 
 - *Built-in player* (default): the film plays in StreamSync's own film
   window. Every sync is checked once playback has restarted and any
-  remainder is trimmed away - lands within ~10 ms. Fullscreen bar and
+  remainder is trimmed away - lands within ~3 ms. Fullscreen bar and
   subtitle picker included.
 - *VLC app*: your normal VLC opens and StreamSync drives it remotely. Its
   remote interface only seeks on whole seconds, so StreamSync times each
@@ -227,7 +234,7 @@ Under **Settings > Player**:
 The **Fine-tune** row nudges the film against the stream: **−0.5** and
 **+0.5** seconds, and **−1 frame** and **+1 frame** (one of the film's
 frames, 42 ms at 24 fps), with the total shown in between and **Reset**
-to clear it. While playing, a nudge runs the film 5% fast or slow until
+to clear it. While playing, a nudge runs the film up to 6% fast or slow until
 it has moved by exactly that much - smooth, no seek, no freeze; while
 paused, it steps exactly. Nudges add up to an offset that every later
 sync keeps, so a nudge is not "corrected" away.
@@ -276,9 +283,14 @@ every**, 10 s at the least):
   scans about 45 s either side of where the film *should* be - roughly
   one second of CPU work per check, then it sleeps. Raise the interval if
   you want it even lighter.
-- Drift beyond 0.1 s is corrected automatically, small enough that lips
-  stay with the stream's voices. Your fine-tune offset is part of where
-  the film *should* be, so it is kept.
+- Between the checks it listens on: a stream's sound that slips - by a
+  few hundredths of a second when its sender or your browser stumbles - is
+  followed within about two seconds, so lips stay with the voices. Your
+  fine-tune offset is part of where the film *should* be, so it is kept.
+  (This, too, needs the film muted on Windows: see **Pause with the
+  stream**, which does the same.)
+- After a few checks that find nothing it looks further, up to the whole
+  film now and then, for a streamer who skipped.
 - If checks keep failing the same way, auto mode turns itself off and
   says why.
 
@@ -301,8 +313,8 @@ says what it hears:
 - where the film's track is quiet, there is nothing to listen for, and
   nothing is decided (**Film is quiet here**);
 - where the film has sound and the stream carries it, the film plays on
-  (**Hearing the film**). If that sound arrives more than 0.1 s early
-  or late, the film is moved onto it;
+  (**Hearing the film**). If that sound slips, by a few hundredths of a
+  second or by half a second, the film is moved after it;
 - where the film has sound and the stream does not carry it, the film
   pauses (**Stream paused**), whatever the streamer is saying.
 
@@ -333,7 +345,7 @@ sounds like yours, and a stereo or mono one, is heard exactly as before:
 a replay of such a night came out the same, look for look.
 
 When the film's sound comes back, the film plays from exactly where the
-stream is, typically 0.6 to 1 s later. A streamer talking through his
+stream is, typically within half a second to a second. A streamer talking through his
 pause does not count as the film coming back, even where his voice
 happens to resemble the film's sound. A stream that comes back up to
 about 2 s from where it stopped, or 3 s from where it would have got to -
@@ -344,28 +356,29 @@ where it stopped, and in time the whole film, and plays from there. Press Play y
 the stream is paused and the film plays on; StreamSync follows again once
 it hears the film on the stream, or after your next sync.
 
-**Settings > Pause with the stream** sets how soon it pauses. A streamer
-talking over the film can hide its sound from a short listen while it is
-still playing, so the faster rules also pause for a moment now and then
-while they talk. Measured on simulated streams (real film soundtracks and
-read speech, with ducking, compression and streaming codecs):
+**Settings > Pause with the stream** sets how sure it has to be before it
+pauses. A streamer talking over the film hides its sound from a short
+listen while it is still playing, so what is weighed is how likely the
+film is to be gone, listen after listen, against how likely it is to be
+there under a voice. Where the stream plays the very recording you have,
+the film is heard under any talk, and a miss or three is a stop. Where it
+plays another copy, a run of misses counts for less, and silence between
+the streamer's words where the film should be heard counts for more.
+Measured on simulated streams (films under talk that ducks them, with
+compression and streaming codecs):
 
-| Rule | Notices a pause after (typical, slow cases) | False pauses a minute while the streamer talks |
+| Rule | Notices a pause after (typical, slow cases) | False pauses a minute while the streamer talks: another copy / the same recording |
 |---|---|---|
-| Steady | about 1 s on silence, 1.2-1.6 s with talk; up to ~4 s | 0.3 to 3 |
-| **Balanced** (the default) | about 1 s; up to ~1.7 s | 1 to 7 |
-| Fast | 0.7-0.8 s; up to ~1.1 s | 4 to 17 |
-| Instant | 0.3-0.6 s; up to 0.8 s | 29 to 75 |
+| Steady | 0.5-1.0 s; up to ~3 s | 0 to 0.1 / none |
+| **Balanced** (the default) | 0.4-0.8 s; up to ~2 s | 0 to 0.4 / none |
+| Fast | 0.3-0.7 s; up to ~1.2 s | 0.8 to 4 / none to 0.4 |
+| Instant | 0.3-0.7 s; up to ~1 s | 3 to 8 / none to 0.4 |
 
-The false pauses go from a streamer 5 dB quieter than the film to one
-10 dB louder. With nobody talking over the film, none of the rules paused
-by mistake. A stream you mute sounds the same as a paused one, so the
-film pauses then too.
-
-Steady has a price the table doesn't show. It waits for three listens in
-a row that miss the film outright, and a streamer who talks through the
-pause rarely gives it those: in live tests it took up to 35 s to notice
-such a stop. Balanced noticed the same stops within a few seconds.
+The slow cases are a pause filled with other sound - a voice that never
+stops for breath, music, an ad - on a stream that plays another copy.
+Real streams are less tidy than simulated ones; expect the order of the
+rules to hold, not each number. A stream you mute sounds the same as a
+paused one, so the film pauses then too.
 
 ## See the streamer during pauses
 
@@ -410,7 +423,9 @@ The built-in player draws into StreamSync's film window. On both systems:
   film's tracks, or Load subtitle file...), Hide video window.
 - **Scroll** changes the volume in steps of 5%, up to 125%, with an
   on-screen readout. Scrolling never unmutes the film: muted is what keeps
-  the film's sound out of what StreamSync listens to.
+  the film's sound out of what StreamSync listens to. With the film's sound
+  on (on Windows, or in the VLC app), StreamSync hears the film itself, so
+  between syncs it does not follow a stream that slips, and can miss a pause.
 - In **fullscreen**, moving the mouse shows a control bar along the bottom;
   it hides again with the pointer after a couple of seconds at rest. It
   has the timeline (click or drag to seek), **Pause**, **Stop**, **−1
@@ -647,21 +662,42 @@ Step by step, with a first sync test: [MAC_FIRST_RUN.md](MAC_FIRST_RUN.md).
   line up best. Every match reports how far it stands above everything
   else in the search (peak z) and above the best other candidate
   (score), both in standard deviations; weak matches are flagged rather
-  than trusted. After a sync, its match is made exact: the recording is
-  cross-correlated with the film's own sound around it, in 2 s windows
-  weighted so that a voice over the film counts for little (GCC-PHAT),
-  which places it to a fraction of a millisecond rather than the
-  search's 16 ms steps. When the recording was not clear enough for that,
-  StreamSync listens 10 s more, up to three times, and moves the film by
-  what it finds - by over 50 ms only once a second look agrees, as that
-  means the stream itself moved. Files whose timestamps do not start at
+  than trusted.
+- **Waveform**: those bands are the fallback. First the sound itself is
+  compared: recording and film are each flattened in 32 ms frames, so that
+  every moment and every frequency counts the same however loud it is,
+  and then cross-correlated. A voice spoils only the moments and
+  frequencies it fills; the rest of the film still lines up to the
+  sample. Where the stream plays the recording you have, 0.6 s of it is
+  enough to find the film under a voice four times as loud, to a fraction
+  of a millisecond. The bands decide where it can't: another release's
+  mix, or a stream your browser is playing faster to catch up. A match is
+  of where the stream was at the *end* of the recording, so a stream that
+  stumbled in the middle is not placed by what it played before. When a
+  sync could not be made exact on its own recording, StreamSync goes on
+  listening for up to 45 s and moves the film by what it finds. Files
+  whose timestamps do not start at
   zero (.m2ts, .ts, some MP4s) are handled.
+- **Keeping step**: while the film plays, the stream's last second is
+  measured against the film every half second, to a fraction of a
+  millisecond, and the film runs up to 6% fast or slow for a moment when several
+  measurements agree that the stream has slipped. A slip moves all of a
+  stream's sound, so while some of it is still heard where the film is,
+  what sits elsewhere is that copy's music, and nothing is moved. Music
+  with a steady beat matches itself one beat away: a match off the film's
+  place counts only if no place within 3 s matches clearly better.
 - **Pause with the stream**: each look compares the stream's last 0.6 s
   with the film's own sound only where the stream should be (0.4 s either
   side, for drift), from the film's audio decoded ahead in 60 s blocks,
   so a look costs a few milliseconds. The film's own level there says
-  whether there is anything to hear; how many looks in a row may miss the
-  film before it pauses is the rule chosen in Settings. A film with a
+  whether there is anything to hear. Each look adds to the odds that the
+  film is gone, against its being there and plain, or there and hidden
+  under a voice: by how well it correlates, by whether it does so at the
+  film's place or anywhere, and by stretches of the stream far quieter
+  than the film would be. The film pauses at the odds the rule chosen in
+  Settings asks for. Where the film's waveform itself is found in the
+  stream, a look is all but certain, and that alone decides for as long as
+  it goes on being found. A film with a
   centre channel has it decoded too (one decode gives both), and each
   playing look is also compared with the centre alone. Once the centre has
   beaten the mix by more than 0.15 on over 5% of the last 800 playing
@@ -679,7 +715,9 @@ Step by step, with a first sync test: [MAC_FIRST_RUN.md](MAC_FIRST_RUN.md).
   correlating well and standing clear of every other alignment it
   reaches: the film's sound makes one sharp peak, a voice that happens to
   correlate several of a size, and a stretch of film that repeats the
-  sound nearby a smaller one beside the real peak. Where the film's music
+  sound nearby a smaller one beside the real peak. Two looks 0.15 s apart
+  are enough where the waveform is found, and there a stream that skipped
+  up to 27 s either way is found as directly. Where the film's music
   repeats itself within that reach (a steady beat), the real peak may not
   stand clear either, and the film waits for a later look or the full
   match. A full match runs every few seconds over a widening stretch of
@@ -742,8 +780,12 @@ Step by step, with a first sync test: [MAC_FIRST_RUN.md](MAC_FIRST_RUN.md).
   A seek stalls playback for an amount that depends on the
   file and the CPU (75 ms to over half a second), so after every seek
   StreamSync measures where playback really landed, trims the rest with a
-  5% speed change, and learns the stall for next time: syncs land within
-  about 10 ms, measured against the frames actually displayed. Every
+  speed change of up to 6%, and learns the stall for next time: syncs land
+  within about 3 ms, measured against the frames actually displayed. It
+  goes on looking once a second, and brings the film back if a drive that
+  hung has left it behind. Sound lost on the way because the computer was
+  too busy to fetch it leaves its place empty in the recording rather than
+  closing up, which would put the film off by as much. Every
   match decision (window, score, z, drift, applied or not) is written to
   the log, so a session that went wrong leaves the evidence behind.
 
