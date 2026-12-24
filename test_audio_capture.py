@@ -255,7 +255,9 @@ while True:
     n += block
     if mode == "change" and n >= rate * 0.3:
         say({"type": "event", "event": "output-changed"})
-        sys.exit(3)
+        # at once, as sstap goes: sys.exit() waited a second for the thread
+        # reading stdin and then crashed, its output still open meanwhile
+        os._exit(3)
     if mode == "garbage" and n >= rate * 0.3:
         out.write(b"JUNK")
         out.flush()
