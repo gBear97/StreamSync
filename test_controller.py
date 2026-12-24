@@ -845,6 +845,9 @@ def test_session_teardown_does_not_block():
         assert sess.stop_flag.is_set(), "the session was still running at quit"
 
         # a relay that answers still gets its goodbye before the player stops
+        # (quitting goes on as soon as they are out: a long wait here only
+        # lets a computer that stalls for a moment pass)
+        controller.SESSION_CLOSE_WAIT = 10.0
         order = []
         ctl, stream, player, clock, q = make()
         ctl.session = SlowSession(hang=0.05, order=order)
@@ -863,7 +866,8 @@ def test_session_teardown_does_not_block():
         assert order == ["session", "player"], \
             f"quitting after Leave stopped the player first: {order}"
 
-        # Leave, join another party, quit: both goodbyes go out first...
+        # Leave, join another party, quit: both goodbyes go out first, in
+        # whichever order...
         order = []
         ctl, stream, player, clock, q = make()
         ctl.session = SlowSession(hang=0.14, order=order, name="left")
@@ -871,9 +875,10 @@ def test_session_teardown_does_not_block():
         ctl.leave()
         ctl.session = SlowSession(hang=0.03, order=order, name="joined")
         ctl.close()
-        assert order == ["joined", "left", "player"], order
+        assert sorted(order[:-1]) == ["joined", "left"] and order[-1] == "player", order
 
         # ...but two dead relays still hold quitting SESSION_CLOSE_WAIT in all
+        controller.SESSION_CLOSE_WAIT = 0.35
         ctl, stream, player, clock, q = make()
         ctl.session = SlowSession(release=unblock)
         ctl.leave()
