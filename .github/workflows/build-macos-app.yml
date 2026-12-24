@@ -153,6 +153,20 @@ jobs:
         timeout-minutes: 3
         run: dist/StreamSync.app/Contents/MacOS/StreamSync --starts
 
+      # And it is asked there, beside the installed app and under the name it
+      # has until the swap - not one PyInstaller's launcher starts under, once.
+      - name: Verify the built app says so where an update puts it
+        timeout-minutes: 3
+        run: |
+          python3 - <<'EOF'
+          import shutil, subprocess, updater
+          staged = updater.staged_path("dist/StreamSync.app")
+          subprocess.run(["/usr/bin/ditto", "dist/StreamSync.app", staged], check=True)
+          updater.verify_starts(staged)
+          shutil.rmtree(staged)
+          print("starts as", staged)
+          EOF
+
       # The report exists so a user on a machine we cannot reach can send
       # us one command's output. If it ever throws inside the bundle it
       # would do so exactly when someone is already stuck, so run it here

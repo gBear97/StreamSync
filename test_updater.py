@@ -732,7 +732,7 @@ def main():
 
         home = tempfile.mkdtemp()
         app_path = os.path.join(home, "StreamSync.app")
-        staged_path = app_path + ".new"
+        staged_path = updater.staged_path(app_path)
         real_verify, real_starts = updater.verify_signature, updater.verify_starts
         _sp.run = run
 
@@ -780,7 +780,7 @@ def main():
         return out
 
     got, calls, mount, mount_left, _ = _stage_with()
-    check("hdiutil works: staged", got, "StreamSync.app.new")
+    check("hdiutil works: staged", got, "StreamSync.new.app")
     check("hdiutil works: diskutil never asked", _tools(calls),
           ["hdiutil attach", "ditto", "hdiutil detach"])
     check("hdiutil uses absolute path and timeout",
@@ -791,7 +791,7 @@ def main():
           ("/usr/bin/ditto", True))
 
     got, calls, mount, mount_left, _ = _stage_with(hdiutil="fails")
-    check("hdiutil refuses: staged through diskutil", got, "StreamSync.app.new")
+    check("hdiutil refuses: staged through diskutil", got, "StreamSync.new.app")
     check("hdiutil refuses: diskutil's attach", calls[1][0],
           ["/usr/sbin/diskutil", "image", "attach", "--readOnly", "--mountOptions",
            "nobrowse", "--mountPoint", mount, "/tmp/StreamSync.dmg"])
@@ -799,7 +799,7 @@ def main():
           ["/usr/bin/hdiutil", "detach", mount])
 
     got, calls, mount, mount_left, _ = _stage_with(hdiutil="missing", detach="missing")
-    check("hdiutil gone: staged through diskutil", got, "StreamSync.app.new")
+    check("hdiutil gone: staged through diskutil", got, "StreamSync.new.app")
     check("hdiutil gone: the tools", _tools(calls),
           ["hdiutil attach", "diskutil image attach", "ditto",
            "hdiutil detach", "diskutil eject"])
@@ -837,6 +837,11 @@ def main():
     check("DMG without app: raises UpdateError", type(got), updater.UpdateError)
     check("DMG without app: cleans up mount folder", mount_left, False)
 
+    # PyInstaller's launcher starts an app only from a folder ending in .app
+    check("staged beside the installed app, as an app",
+          updater.staged_path("/Applications/StreamSync.app"),
+          "/Applications/StreamSync.new.app")
+
     # failed signature removes staged bundle
     got, calls, mount, mount_left, staged_left = _stage_with(verify_ok=False)
     check("bad signature: raises UpdateError", type(got), updater.UpdateError)
@@ -857,7 +862,7 @@ def main():
             return _Result(outcome, "", "")
         _sp.run = run
         try:
-            updater.verify_starts("/A/StreamSync.app.new")
+            updater.verify_starts("/A/StreamSync.new.app")
         except updater.UpdateError as e:
             return str(e)
         finally:
@@ -865,7 +870,7 @@ def main():
         return asked[0]
 
     check("the staged version is asked if it starts", _starts_with(0),
-          ([os.path.join("/A/StreamSync.app.new", "Contents", "MacOS", "StreamSync"), "--starts"],
+          ([os.path.join("/A/StreamSync.new.app", "Contents", "MacOS", "StreamSync"), "--starts"],
            "1", True))
     check("it does not", _starts_with(1),
           "The new version does not start on this Mac, so it was not installed.")
@@ -876,7 +881,7 @@ def main():
     # expected_version checked against staged/Contents/Info.plist
     got, _, _, _, staged_left = _stage_with(
         plist_version="9.9.9", expected_version="v9.9.9")
-    check("stage Info.plist version match succeeds", got, "StreamSync.app.new")
+    check("stage Info.plist version match succeeds", got, "StreamSync.new.app")
     got, _, _, _, staged_left = _stage_with(
         plist_version="2.0.5", expected_version="v9.9.9")
     check("stage Info.plist version mismatch refused", type(got), updater.UpdateError)
@@ -887,7 +892,7 @@ def main():
     ver_dmg = "/tmp/StreamSync-9.9.9-arm64-abc1234.dmg"
     got, _, _, _, staged_left = _stage_with(dmg_path=ver_dmg, plist_version="9.9.9")
     check("stage versioned DMG (omitted expected_version) matching Info.plist succeeds",
-          got, "StreamSync.app.new")
+          got, "StreamSync.new.app")
     got, _, _, _, staged_left = _stage_with(dmg_path=ver_dmg, plist_version="2.0.5")
     check("stage versioned DMG (omitted expected_version) mismatched Info.plist refused",
           type(got), updater.UpdateError)
@@ -1327,7 +1332,7 @@ def main():
 
     # The Mac's half: the version is the staged bundle's own, and is noted
     # only once the helper that swaps it in has started.
-    staged = os.path.join(folder, "StreamSync.app.new")
+    staged = os.path.join(folder, "StreamSync.new.app")
     os.makedirs(os.path.join(staged, "Contents"))
     with open(os.path.join(staged, "Contents", "Info.plist"), "wb") as f:
         plistlib.dump({"CFBundleShortVersionString": "99.0.2"}, f)

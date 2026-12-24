@@ -601,6 +601,15 @@ def _detach(mount):
         pass
 
 
+def staged_path(app_path):
+    """Where the new version waits beside the installed one: StreamSync.new.app.
+    A folder that does not end in .app is no app to PyInstaller's launcher, which
+    then looks for Python in the wrong place: as StreamSync.app.new every version
+    failed verify_starts, the good ones too."""
+    stem, ext = os.path.splitext(app_path)
+    return stem + ".new" + ext
+
+
 def stage(dmg_path, app_path, log=print, expected_version=None):
     """Copy the new bundle out of the disk image, beside the installed one.
 
@@ -614,12 +623,13 @@ def stage(dmg_path, app_path, log=print, expected_version=None):
     except UpdateError:
         _detach(mount)       # in case it half-attached; removes the folder
         raise
-    staged = app_path + ".new"
+    staged = staged_path(app_path)
     try:
         src = os.path.join(mount, "StreamSync.app")
         if not os.path.isdir(src):
             raise UpdateError("The disk image does not contain StreamSync.app.")
-        shutil.rmtree(staged, ignore_errors=True)
+        for left in (staged, app_path + ".new"):      # (its name up to 2.0.11)
+            shutil.rmtree(left, ignore_errors=True)
         log("Copying the new version into place...")
         try:
             subprocess.run(["/usr/bin/ditto", src, staged], check=True,
