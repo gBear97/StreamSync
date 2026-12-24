@@ -122,6 +122,8 @@ class Shell(adapter.PlatformAdapter):
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         root.after(80, self._poll_queue)
         root.after(700, self._tick_time)
+        if not _selftest():          # a selftest runs beside the user's app: the note is theirs
+            root.after(1000, self._after_update)
         if self.check_updates_var.get() and not _selftest():
             # Quiet: nobody asked, so it only speaks up when there is
             # something newer. Late-bound: a test may replace _check_updates

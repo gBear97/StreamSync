@@ -253,6 +253,8 @@ CONTRACT = {
                            "download_verified does not wrap it)",
         "_init_updates": "(); the update state: _update_checking, _update_offer, "
                          "_update_running, _update_cancel, _update_line; no Tk",
+        "_after_update": "(); at startup: says so if the update the app last closed for did not "
+                         "go in",
         "_check_updates": "(quiet=True); one check at a time, on a thread, which always posts "
                           "one of update, update_none or update_err",
         "_show_update_offer": "(); opens the offer the last check found (Settings' 'Update...')",

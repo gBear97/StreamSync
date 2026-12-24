@@ -10,7 +10,9 @@ Installing is the platform's seam (_installed_target, _install_update):
 the Mac stages the new bundle and swaps it in after we quit; Windows runs
 the installer. This module downloads and verifies, on a worker thread
 that talks to the Tk thread only through self.q, and closes the app the
-normal way once the platform has started the new version.
+normal way once the platform has started the new version. Should that
+fail after the app has closed, the old version is opened again, and says
+so as it starts (_after_update).
 
 updater is looked up at call time, so tests can swap it. A download is
 trusted only once SHA256SUMS.sig checks out against the release key
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import webbrowser
 
+import diagnostics
 import updater
 from ui import dialogs
 from version import __version__
@@ -40,6 +43,28 @@ class UpdateFlow:
         self._update_running = False
         self._update_cancel = threading.Event()
         self._update_line = f"StreamSync {__version__}"
+
+    def _after_update(self):
+        """At startup: if the app last closed for an update, did it go in?
+        The new version only logs it. The old one, opened again because it
+        did not, says so in the Update window; Settings still offers it."""
+        last = updater.finished_update()
+        if last is None:
+            return
+        tag, went_in = last
+        ver = tag.lstrip("vV")
+        if went_in:
+            diagnostics.log(f"update: {ver} went in")
+            return
+        diagnostics.log(f"update: {ver} did not go in; still {__version__}")
+        self._update_line = f"StreamSync {ver} didn't install. You still have {__version__}."
+        self._refresh_update_line()
+        if self._update_dialog is None:
+            self._open_update_dialog(tag, {})
+        if self._update_dialog is not None:  # Escape can close it as it opens, on the Mac
+            self._update_dialog.show_failed(
+                f"StreamSync closed to install {ver}, but it didn't go in, so {__version__} "
+                "was opened again. You can try again from Settings, under Updates.")
 
     # --- checking --------------------------------------------------------
 

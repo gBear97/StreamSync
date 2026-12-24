@@ -14,20 +14,25 @@ ui.platform_win and ui.platform_mac.
     python streamsync.py --diagnose   the diagnostics report, printed
     python streamsync.py --netcheck   can this build make a verified HTTPS
                                       request?
+    python streamsync.py --starts     does this build load on this computer?
+                                      An update asks its new version before
+                                      the old one is replaced
 
 Only one copy of the app runs at a time: a second launch brings the one
-running forward and exits (singleinstance). The three checks above run
+running forward and exits (singleinstance). The four checks above run
 whether or not it is.
 """
 
 import os
 import sys
+import threading
 import traceback
 
 import depcheck
 import diagnostics
 
 ERROR_LOG = os.path.expanduser("~/.streamsync-error.log")
+STARTS_WITHIN = 60.0         # seconds; see _starts
 
 
 def _report(details):
@@ -61,7 +66,50 @@ def _report(details):
         pass  # no Tk, or Tk is itself the casualty - the log still has it
 
 
+def _answer(code):
+    """End now with `code` - and say it first in the file named after
+    --starts, if one is, for an installer that cannot count on this
+    process ending (installer/StreamSync.iss)."""
+    named = sys.argv[sys.argv.index("--starts") + 1:]
+    if named:
+        try:
+            with open(named[0] + ".part", "w") as f:
+                f.write(str(code))
+            os.replace(named[0] + ".part", named[0])
+        except OSError:
+            pass
+    os._exit(code)
+
+
+def _starts():
+    """The answer to --starts: 0 once everything the app is made of has
+    loaded, 1 when some of it would not, with the reason in the log.
+
+    No window, no VLC and no sound device: a computer without those is no
+    reason to refuse an update. Loading that is only slow is not one
+    either - a virus scanner reading every new file - so after
+    STARTS_WITHIN it answers yes."""
+    slow = threading.Timer(STARTS_WITHIN, _answer, (0,))
+    slow.daemon = True
+    slow.start()
+    try:
+        import tkinter
+        tkinter.Tcl()                # its scripts are files of their own
+        from ui import shell
+        shell.default_platform()
+        if depcheck.ffmpeg_ok() is False:
+            raise RuntimeError("the bundled ffmpeg does not run")
+    except Exception:
+        diagnostics.log_block("THIS VERSION DOES NOT START HERE:", traceback.format_exc())
+        return 1
+    return 0
+
+
 def main():
+    # Asked of a new version before it replaces the installed one.
+    if "--starts" in sys.argv:
+        _answer(_starts())
+
     # A frozen build has no console and no test harness reaching inside it,
     # so this is how CI asks the shipped bundle - the real one, not a
     # source checkout with the system's CA store behind it - whether it can

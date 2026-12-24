@@ -685,7 +685,7 @@ def main():
 
     # --- staging a Mac update: mounting the disk image ---------------------
     def _stage_with(hdiutil="ok", diskutil="ok", detach="ok", ditto="ok",
-                    verify_ok=True, has_app=True, plist_version=None,
+                    verify_ok=True, starts_ok=True, has_app=True, plist_version=None,
                     plist_data=None, dmg_path="/tmp/StreamSync.dmg",
                     expected_version=None):
         """Run stage() over fake tools. Returns (result, commands, mount,
@@ -733,8 +733,13 @@ def main():
         home = tempfile.mkdtemp()
         app_path = os.path.join(home, "StreamSync.app")
         staged_path = app_path + ".new"
-        real_verify = updater.verify_signature
+        real_verify, real_starts = updater.verify_signature, updater.verify_starts
         _sp.run = run
+
+        def _starts(path):
+            if not starts_ok:
+                raise updater.UpdateError("does not start")
+        updater.verify_starts = _starts
         if verify_ok:
             updater.verify_signature = lambda path: True
         else:
@@ -756,7 +761,7 @@ def main():
             mount_left = any(os.path.exists(m) for m in mounts)
             staged_left = os.path.exists(staged_path)
             _sp.run = _real_run
-            updater.verify_signature = real_verify
+            updater.verify_signature, updater.verify_starts = real_verify, real_starts
             for folder in [home] + mounts:
                 shutil.rmtree(folder, ignore_errors=True)
         return result, calls, (mounts or [None])[0], mount_left, staged_left
@@ -837,6 +842,37 @@ def main():
     check("bad signature: raises UpdateError", type(got), updater.UpdateError)
     check("bad signature: removes staged .new bundle", staged_left, False)
 
+    # a version that does not load on this Mac is refused with the old one open
+    got, calls, mount, mount_left, staged_left = _stage_with(starts_ok=False)
+    check("does not start: raises UpdateError", str(got), "does not start")
+    check("does not start: removes staged .new bundle", staged_left, False)
+
+    def _starts_with(outcome):
+        asked = []
+
+        def run(cmd, **kw):
+            asked.append((cmd, kw["env"].get("PYINSTALLER_RESET_ENVIRONMENT"), bool(kw["timeout"])))
+            if isinstance(outcome, Exception):
+                raise outcome
+            return _Result(outcome, "", "")
+        _sp.run = run
+        try:
+            updater.verify_starts("/A/StreamSync.app.new")
+        except updater.UpdateError as e:
+            return str(e)
+        finally:
+            _sp.run = _real_run
+        return asked[0]
+
+    check("the staged version is asked if it starts", _starts_with(0),
+          ([os.path.join("/A/StreamSync.app.new", "Contents", "MacOS", "StreamSync"), "--starts"],
+           "1", True))
+    check("it does not", _starts_with(1),
+          "The new version does not start on this Mac, so it was not installed.")
+    check("it cannot be run at all", _starts_with(OSError("bad CPU type")),
+          "The new version could not be run on this Mac.\n\nbad CPU type")
+    check("only slow: not refused", type(_starts_with(_sp.TimeoutExpired("x", 1))), tuple)
+
     # expected_version checked against staged/Contents/Info.plist
     got, _, _, _, staged_left = _stage_with(
         plist_version="9.9.9", expected_version="v9.9.9")
@@ -879,19 +915,65 @@ def main():
         localappdata=LOCAL), None)
     check("this test process", updater.installed_exe_path(), None)
 
-    # the installer is started detached, silent, and told to relaunch
-    _launched = []
-    _real_popen = _sp.Popen
-    _sp.Popen = lambda args, **kw: _launched.append((args, kw))
-    try:
-        updater.install_and_relaunch_windows(r"C:\Temp\setup.exe")
-    finally:
-        _sp.Popen = _real_popen
-    args, kw = _launched[0]
-    check("installer command", args, [r"C:\Temp\setup.exe", "/VERYSILENT",
-                                      "/SUPPRESSMSGBOXES", "/NORESTART",
-                                      "/relaunch=1"])
-    check("installer detached", kw.get("creationflags", 0) & 0x8, 0x8)
+    # the installer is started detached, silent, and told to relaunch; one that
+    # cannot start, or stops at once, is reported with the app still open
+    class _Setup:
+        """An installer that ends with `code`, or is still at it (None) and
+        says so in its log at the third look (ready), or never does."""
+        def __init__(self, code, ready=True):
+            self.returncode, self.ready, self.looks = code, ready, 0
+
+        def __call__(self, args, **kw):
+            self.args, self.kw = args, kw
+            self.noted = os.path.exists(updater.UPDATE_NOTE)
+            return self
+
+        def poll(self):
+            self.looks += 1
+            if self.ready and self.returncode is None and self.looks == 3:
+                with open(setup_log, "a") as f:
+                    f.write(f"2026-12-23 12:00:00.000   {updater.SETUP_READY}\n")
+            return self.returncode
+
+    setup_dir = tempfile.mkdtemp(prefix="setup-test-")
+    atexit.register(shutil.rmtree, setup_dir, True)
+    setup_log = os.path.join(setup_dir, "logs", "install.log")
+    updater.UPDATE_NOTE = os.path.join(setup_dir, "updating.json")    # from here on: not this user's
+    SETUP = "StreamSync-99.0.1-windows-x64-abc1234-setup.exe"
+
+    def _install(setup):
+        real = _sp.Popen, updater.SETUP_LOG, updater.SETUP_SETTLES
+        _sp.Popen, updater.SETUP_LOG, updater.SETUP_SETTLES = setup, setup_log, 0.5
+        try:
+            updater.install_and_relaunch_windows(os.path.join(setup_dir, SETUP))
+        except updater.UpdateError as e:
+            return str(e)
+        finally:
+            _sp.Popen, updater.SETUP_LOG, updater.SETUP_SETTLES = real
+        return None
+
+    def _blocked(args, **kw):
+        raise OSError("blocked by the antivirus")
+
+    at_work = _Setup(None)
+    check("installer at work: the app may close", _install(at_work), None)
+    check("and only once the installer says it is under way", at_work.looks, 3)
+    check("the version it closes for is noted before the installer can close the app",
+          (at_work.noted, updater.finished_update()), (True, ("99.0.1", False)))
+    check("installer command", at_work.args, [os.path.join(setup_dir, SETUP), "/VERYSILENT",
+                                              "/SUPPRESSMSGBOXES", "/NORESTART",
+                                              "/relaunch=1", "/LOG=" + setup_log])
+    check("installer detached", at_work.kw.get("creationflags", 0) & 0x8, 0x8)
+    check("installer finished already: no failure", _install(_Setup(0)), None)
+    check("installer that never says so: waited for, then trusted",
+          _install(_Setup(None, ready=False)), None)
+    updater.finished_update()                 # those two's note
+    check("installer that stops at once: said", _install(_Setup(1)),
+          "The installer stopped as soon as it started (exit code 1).")
+    check("installer that cannot start: said", _install(_blocked),
+          "Windows could not start the installer.\n\nblocked by the antivirus")
+    check("an update that failed with the app open leaves no note", updater.finished_update(), None)
+    check("no log asked for where none can be written", updater._setup_log_arg(setup_dir), [])
 
     # --- clearing away old update downloads ---------------------------------
     MiB = 1 << 20
@@ -1082,7 +1164,15 @@ def main():
         or not os.path.basename(p).startswith(updater.SWAP_PREFIX)], [])
 
     # --- the Mac's swap script: it swaps, relaunches, and leaves nothing ----
-    def _swap(staged=True, still_running=False):
+    def _swap(staged=True, still_running=False, wont_move=None, wont_open=False, running=False,
+              stuck_old=False, slow_open=False):
+        """Run the real script on folders standing in for the apps (the old
+        one's Info.plist is 1 byte, the new one's 2), with stand-ins for the
+        commands that would touch the Mac. wont_move: "old" or "new", the app
+        that cannot be moved from its place. wont_open: macOS refuses to open
+        the new version. running: but it is running all the same. stuck_old:
+        an earlier .old that cannot be deleted. slow_open: open fails the
+        first time it is asked, whatever for."""
         folder = tempfile.mkdtemp(prefix="swap-test-")
         _roots.append(folder)
         app = os.path.join(folder, "Applications", "StreamSync.app")
@@ -1093,9 +1183,28 @@ def main():
         bin_dir = os.path.join(folder, "bin")
         os.makedirs(bin_dir)
         asked = os.path.join(folder, "asked")
-        with open(os.path.join(bin_dir, "open"), "w") as f:
-            f.write(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{asked}"\n')
-        os.chmod(os.path.join(bin_dir, "open"), 0o755)
+
+        def _command(name, body):
+            with open(os.path.join(bin_dir, name), "w", newline="\n") as f:
+                f.write("#!/bin/sh\n" + body + "\n")
+            os.chmod(os.path.join(bin_dir, name), 0o755)
+
+        # says which app it was asked for: the size of its Info.plist
+        _command("open", f'size=$(($(wc -c < "$2/Contents/Info.plist")))\n'
+                         f'echo "$1 $2 $size" >> "{asked}"\n'
+                         + ('[ "$size" != 2 ]' if wont_open else "")
+                         + (f'[ "$(($(wc -l < "{asked}")))" != 1 ]' if slow_open else ""))
+        if stuck_old:
+            os.makedirs(app + ".old")
+            _command("rm", f'[ "$3" != "{app}.old" ] || exit 1\nexec /bin/rm "$@"')
+        if wont_move:
+            stuck = {"old": app, "new": new}[wont_move]
+            _command("mv", f'[ "$2" != "{stuck}" ] || exit 1\nexec /bin/mv "$@"')
+        if slow_open:
+            _command("sleep", ":")
+        if wont_open:
+            _command("sleep", ":")
+            _command("ps", f'echo "{app}/Contents/MacOS/StreamSync"' if running else "echo /sbin/launchd")
         gone = _sp.Popen([sys.executable, "-c", "pass"])
         gone.wait()
         started = []
@@ -1128,8 +1237,7 @@ def main():
     check("swap script guards live PID exit",
           'if kill -0 "$PID" 2>/dev/null; then' in updater._SWAP, True)
     check("swap script checks rm -rf -- $OLD",
-          'rm -rf -- "$OLD" || exit 1' in updater._SWAP
-          and '[ ! -e "$OLD" ] || exit 1' in updater._SWAP, True)
+          'rm -rf -- "$OLD"\n[ ! -e "$OLD" ] || OLD=' in updater._SWAP, True)
 
     if sys.platform == "win32" or not os.path.exists("/bin/sh"):
         print("  swap script checks SKIPPED: the Mac's script needs sh")
@@ -1140,12 +1248,34 @@ def main():
               (_plist(app), os.path.exists(app + ".old"),
                os.path.exists(os.path.join(folder, "staged", "StreamSync.app"))),
               (2, False, False))
-        check("swap: the new app opened", said, ["-a", app])
+        check("swap: the new app opened", said, [f"-a {app} 2"])
         check("swap: its script gone with it", updater.old_swap_scripts(folder), [])
-        folder, app, code, said = _swap(staged=False)
-        check("failed swap: says so, the old app back, nothing opened",
-              (code, _plist(app), os.path.exists(app + ".old"), said), (1, 1, False, None))
-        check("failed swap: its script gone too", updater.old_swap_scripts(folder), [])
+        # However it fails, the old app is where it was and open again: the user's
+        # closed for this, and nothing else will bring it back.
+        for label, how in (("no staged copy", {"staged": False}),
+                           ("the old app cannot be moved", {"wont_move": "old"}),
+                           ("the new one cannot be moved", {"wont_move": "new"})):
+            folder, app, code, said = _swap(**how)
+            check(f"failed swap, {label}: says so, the old app back and opened, nothing left over",
+                  (code, _plist(app), os.path.exists(app + ".old"),
+                   os.path.exists(os.path.join(folder, "staged", "StreamSync.app")), said),
+                  (1, 1, False, False, [f"-a {app} 1"]))
+            check(f"failed swap, {label}: its script gone too", updater.old_swap_scripts(folder), [])
+        folder, app, code, said = _swap(wont_open=True)
+        check("macOS will not open the new app: asked twice, then the old one back and opened",
+              (code, _plist(app), os.path.exists(app + ".old"),
+               os.path.exists(os.path.join(folder, "staged", "StreamSync.app")), said),
+              (1, 1, False, False, [f"-a {app} 2", f"-a {app} 2", f"-a {app} 1"]))
+        folder, app, code, said = _swap(wont_open=True, running=True)
+        check("open calls the new app failed but it is running: it stays",
+              (code, _plist(app), os.path.exists(app + ".old"), said),
+              (0, 2, False, [f"-a {app} 2"] * 2))
+        folder, app, code, said = _swap(wont_move="old", slow_open=True)
+        check("the old app is asked to open twice too", (code, said), (1, [f"-a {app} 1"] * 2))
+        folder, app, code, said = _swap(stuck_old=True)
+        check("an earlier .old that cannot be deleted does not stop the update",
+              (code, _plist(app), sorted(os.listdir(os.path.dirname(app))), said),
+              (0, 2, ["StreamSync.app", "StreamSync.app.old"], [f"-a {app} 2"]))
         # An app that never quits (a close that hangs): nothing is swapped under it, and
         # the staged copy is not left beside it. It is waited for ten minutes - the
         # thirty seconds it was given were how an update came to nothing without a word.
@@ -1158,6 +1288,64 @@ def main():
                os.path.exists(os.path.join(folder, "staged", "StreamSync.app")), said),
               (1, 1, False, False, None))
         check("swap under a running app: its script gone too", updater.old_swap_scripts(folder), [])
+
+    # --- did the last update go in? ------------------------------------------------
+    folder = tempfile.mkdtemp(prefix="note-test-")
+    _roots.append(folder)
+    note = os.path.join(folder, "notes", "updating.json")
+    check("no update: nothing to say", updater.finished_update(note), None)
+    for label, tag, current, went_in in (
+            ("the version it was for is running", "v2.0.12", "2.0.12", True),
+            ("a later one is", "v2.0.12", "2.1.0", True),
+            ("the old one was opened again", "v2.0.12", "2.0.11", False)):
+        updater.note_update(tag, note)
+        check(f"last update: {label}", updater.finished_update(note, current), (tag, went_in))
+        check(f"last update: {label}: said once", updater.finished_update(note, current), None)
+    updater.note_update(None, note)
+    check("a version nobody could read is not noted", os.path.exists(note), False)
+    for damaged in ("", "[]", "{}", '{"to": 3}', '{"to": ""}'):
+        with open(note, "w") as f:
+            f.write(damaged)
+        check(f"damaged note {damaged!r}: nothing said, and gone",
+              (updater.finished_update(note), os.path.exists(note)), (None, False))
+    updater.note_update("v2.0.12", os.path.join(note, "no", "such.json"))
+    updater.note_update("v2.0.12", folder)    # nowhere to write it: never in the update's way
+
+    # --- the Windows installer: the old version is whole until the new one is in ----
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "installer", "StreamSync.iss"), encoding="utf-8") as f:
+        iss = f.read()
+    check("installer: deletes nothing before it copies", "[InstallDelete]" in iss, False)
+    check("installer: says it is under way in the words the app waits for",
+          f"Log('{updater.SETUP_READY}');" in iss, True)
+    check("installer: the new exe lands under a name of its own",
+          'DestName: "StreamSync.new.exe"' in iss
+          and 'Excludes: "\\StreamSync.exe"' in iss, True)
+    with open(os.path.join(here, "build_exe.ps1"), encoding="utf-8") as f:
+        check("build: each one's libraries in a folder of its own",
+              "--contents-directory $contents" in f.read(), True)
+
+    # The Mac's half: the version is the staged bundle's own, and is noted
+    # only once the helper that swaps it in has started.
+    staged = os.path.join(folder, "StreamSync.app.new")
+    os.makedirs(os.path.join(staged, "Contents"))
+    with open(os.path.join(staged, "Contents", "Info.plist"), "wb") as f:
+        plistlib.dump({"CFBundleShortVersionString": "99.0.2"}, f)
+    real = _sp.Popen, tempfile.tempdir
+    tempfile.tempdir = folder
+    try:
+        _sp.Popen = _blocked
+        try:
+            updater.swap_and_relaunch("StreamSync.app", staged)
+            check("a helper that cannot start is an error", "nothing raised", "an OSError")
+        except OSError:
+            pass
+        check("the Mac: nothing noted when the helper cannot start", updater.finished_update(), None)
+        _sp.Popen = _Setup(None)
+        updater.swap_and_relaunch("StreamSync.app", staged)
+        check("the Mac: the staged version is noted", updater.finished_update(), ("99.0.2", False))
+    finally:
+        _sp.Popen, tempfile.tempdir = real
 
     # Old swap scripts cleared by sweep
     root = tempfile.mkdtemp(prefix="sweep-test-")
