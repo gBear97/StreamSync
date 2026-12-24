@@ -37,6 +37,7 @@ on:
       - .github/workflows/build-windows.yml
       - build_exe.ps1
       - installer/**
+      - ci/try_failed_update.ps1
 
 permissions:
   contents: read
@@ -163,8 +164,9 @@ jobs:
 
       # The installer as a user gets it: silent install for this user, no
       # admin, then the installed app asked one question (--netcheck runs
-      # before anything needs VLC, so this runner can answer it), then a
-      # silent uninstall that must leave nothing behind.
+      # before anything needs VLC, so this runner can answer it), then an
+      # in-app update that fails and one that does not, then a silent
+      # uninstall that must leave nothing behind.
       - name: Try the installer
         shell: pwsh
         run: |
@@ -193,6 +195,10 @@ jobs:
           if (Test-Path $diagErr) { Get-Content $diagErr }
           if ($run.ExitCode -ne 0 -or -not (Select-String -Path $diagOut -Pattern 'StreamSync diagnostics' -Quiet)) {
             throw "the installed app's --diagnose failed (exit $($run.ExitCode))"
+          }
+          # a tag from before this check has an installer that would not pass it
+          if (Test-Path ci\try_failed_update.ps1) {
+            ./ci/try_failed_update.ps1 -Setup ".\$env:SETUP" -Dir $dir
           }
           $p = Start-Process "$dir\unins000.exe" -Wait -PassThru `
                  -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'

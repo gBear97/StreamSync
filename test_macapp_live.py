@@ -66,6 +66,7 @@ import diagnostics                        # noqa: E402
 import macwindowctl                       # noqa: E402
 import test_macwindowctl as helper_mod    # noqa: E402
 import ui.shell as shell                  # noqa: E402
+import updater                            # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP = helper_mod.APP                      # the stand-in stream app's name
@@ -194,6 +195,7 @@ def _sampler():
 
 # ------------------------------------------------------------------ the app
 
+updater.UPDATE_NOTE = os.path.join(tempfile.gettempdir(), "no-such-streamsync-note")
 root = tk.Tk()
 
 

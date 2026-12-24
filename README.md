@@ -134,9 +134,17 @@ it was; the window says why and offers the download page. Once
 everything checks out:
 
 - **Windows** runs the downloaded installer silently. It closes
-  StreamSync, replaces the installed copy and starts the new version.
-- **macOS** copies the new app beside the old one, quits, swaps them,
-  and relaunches. If the swap fails, the old app is put back.
+  StreamSync, copies the new version in beside the old one, checks that
+  it starts, then switches to it and opens it. If the installer has to
+  stop - a full disk, a locked file, an antivirus that took part of the
+  new version - the old version is still whole, and is opened again.
+- **macOS** copies the new app beside the old one, checks that it
+  starts, quits, swaps them, and relaunches. If the swap fails, or macOS
+  won't open the new version, the old app is put back and opened again.
+
+If the old version does come back, it says that the update didn't go in.
+On Windows, `~/.streamsync/update-install.log` has what the installer
+did. If the power goes during an update, just open StreamSync again.
 
 Settings (`~/.streamsync.json` in your home folder) and the log are
 outside the app's folder, so an update, a reinstall or an uninstall
@@ -940,7 +948,9 @@ The Release workflow:
    (`ci/block_udp_443.sh`);
 4. builds the Windows installer (`build-windows.yml`): the PyInstaller
    app, packed by Inno Setup, then installed silently on the runner, run
-   once (`--netcheck`) and uninstalled again before it is attached;
+   once (`--netcheck`), put through an update that fails and one that
+   doesn't (`ci/try_failed_update.ps1`), and uninstalled again before it
+   is attached;
 5. writes `SHA256SUMS` for the three files, signs it with
    `ci/sign_sums.sh` into `SHA256SUMS.sig`, uploads both, and only then
    publishes the release.

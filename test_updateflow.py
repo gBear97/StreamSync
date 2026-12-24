@@ -458,6 +458,53 @@ finally:
     update.webbrowser = real_webbrowser
 
 
+# --- the start after an update ----------------------------------------------------
+
+def start_after_update():
+    """The next start says so if the update did not go in, once, and the
+    startup check leaves that window be."""
+    def started(last):
+        up = use(FakeUpdater())
+        up.finished_update = lambda: last
+        a = App()
+        a._settings = FakeSettings()
+        a._after_update()
+        return a, up
+
+    said = []
+    real = update.threading, update.dialogs, update.diagnostics.log
+    update.threading = SimpleNamespace(Event=threading.Event, Lock=threading.Lock,
+                                       Thread=SyncThread)
+    update.dialogs = SimpleNamespace(UpdateDialog=FakeDialog)
+    update.diagnostics.log = said.append
+    try:
+        for label, last, logged in (("no update", None, []),
+                                    ("one that went in", ("v9.9.9", True),
+                                     ["update: 9.9.9 went in"])):
+            a, _ = started(last)
+            check(f"the start after {label}: no window, the usual line",
+                  (a._update_dialog, a._update_line, said),
+                  (None, f"StreamSync {__version__}", logged))
+        a, up = started(("v9.9.9", False))
+        check("the start after one that did not go in: logged", said[-1],
+              f"update: 9.9.9 did not go in; still {__version__}")
+        check("and in Settings, which can check again", a._settings.lines[-1],
+              (f"StreamSync 9.9.9 didn't install. You still have {__version__}.", "check"))
+        d = a._update_dialog
+        check("and the Update window says so",
+              (d.tag, d.calls[-1][0], __version__ in d.calls[-1][1]),
+              ("v9.9.9", "show_failed", True))
+        a._check_updates()
+        a.pump()
+        check("the startup check leaves that window be, and keeps the offer",
+              (a._update_dialog is d, a._update_offer), (True, up.available))
+    finally:
+        update.threading, update.dialogs, update.diagnostics.log = real
+
+
+start_after_update()
+
+
 # --- the real dialog, when there is a display ------------------------------------
 
 def real_dialog():

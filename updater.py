@@ -15,9 +15,13 @@ with, so each step is checked rather than trusted:
 - on the Mac, the unpacked bundle must also carry an intact Developer ID
   signature from our own team;
 - the new build is verified *before* anything touches the installed
-  copy. On the Mac the bundle is swapped after the app has quit, by a
-  helper that restores the old one if the move fails; on Windows the
-  installer replaces the app's folder once the app has closed.
+  copy, and an update that fails leaves the installed version working and
+  open again. On the Mac the bundle is swapped after the app has quit, by
+  a helper that puts the old one back if the move fails or macOS will not
+  open the new one; on Windows the installer copies the new version in
+  beside the old one and switches to it last (installer/StreamSync.iss).
+  The app that opens next says so if the update did not go in
+  (note_update, finished_update).
 
 Each launch also clears away the downloads earlier updates left in the
 temp folder (sweep_downloads), the installer that just ran included.
@@ -407,6 +411,13 @@ def download_verified(asset, release, dest_dir, progress=None,
 # minutes, not thirty seconds: given up on, the update the user asked for
 # never happened and nothing said so. If the app is still there after
 # that, the staged copy goes too, so nothing half-done is left beside it.
+# Every other way out opens an app, because the user's has just closed for
+# this: the new one, or the old one where it was (keep_old). The old one is
+# kept until macOS has opened the new one, which it refuses outright when,
+# say, the new version needs a newer macOS. `open` can fail for a moment just
+# after a quit, so it is asked twice, and it reports an app that is only slow
+# to answer as failed, so one that is running counts as opened. An earlier
+# .old that cannot be deleted (another user's) is left, and not an obstacle.
 SWAP_TRIES = 3000            # x 0.2 s
 _SWAP = r"""#!/bin/sh
 rm -f -- "$0"
@@ -420,16 +431,32 @@ if kill -0 "$PID" 2>/dev/null; then
     rm -rf -- "$NEW"
     exit 1
 fi
-rm -rf -- "$OLD" || exit 1
-[ ! -e "$OLD" ] || exit 1
-mv -- "$APP" "$OLD" || exit 1
-if mv -- "$NEW" "$APP"; then
-    rm -rf -- "$OLD"
-else
-    mv -- "$OLD" "$APP"
+launch() {
+    open -a "$APP" && return 0
+    sleep 2
+    open -a "$APP"
+}
+keep_old() {
+    rm -rf -- "$NEW"
+    launch
     exit 1
+}
+opens() {
+    launch || ps -axww -o comm= | grep -F -q -- "/${APP##*/}/Contents/MacOS/"
+}
+rm -rf -- "$OLD"
+[ ! -e "$OLD" ] || OLD="$OLD.$$"
+mv -- "$APP" "$OLD" || keep_old
+if ! mv -- "$NEW" "$APP"; then
+    mv -- "$OLD" "$APP"
+    keep_old
 fi
-open -a "$APP"
+if opens; then
+    rm -rf -- "$OLD"
+    exit 0
+fi
+mv -- "$APP" "$NEW" && mv -- "$OLD" "$APP"
+keep_old
 """
 
 
@@ -490,6 +517,35 @@ def verify_signature(app_path, team_id=TEAM_ID):
     return True
 
 
+# Slower than this to load is a slow Mac, not a broken app (streamsync.py
+# answers for itself well before it).
+STARTS_WITHIN = 120
+
+
+def _fresh_env():
+    """The environment for the version about to replace this one: without
+    what PyInstaller told this one about its own files."""
+    env = {k: v for k, v in os.environ.items() if k not in ("TCL_LIBRARY", "TK_LIBRARY")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
+def verify_starts(app_path):
+    """Refuse a version that does not load on this Mac (streamsync.py
+    --starts), while the one installed is still in place and open. The
+    Windows installer asks its new version the same."""
+    exe = os.path.join(app_path, "Contents", "MacOS", "StreamSync")
+    try:
+        r = subprocess.run([exe, "--starts"], capture_output=True, text=True,
+                           timeout=STARTS_WITHIN, env=_fresh_env())
+    except subprocess.TimeoutExpired:
+        return
+    except OSError as e:
+        raise UpdateError(f"The new version could not be run on this Mac.\n\n{e}") from e
+    if r.returncode:
+        raise UpdateError("The new version does not start on this Mac, so it was not installed.")
+
+
 def _tool_said(e):
     """The last line a failed tool printed, or how it failed to start."""
     if isinstance(e, subprocess.CalledProcessError):
@@ -545,6 +601,15 @@ def _detach(mount):
         pass
 
 
+def staged_path(app_path):
+    """Where the new version waits beside the installed one: StreamSync.new.app.
+    A folder that does not end in .app is no app to PyInstaller's launcher, which
+    then looks for Python in the wrong place: as StreamSync.app.new every version
+    failed verify_starts, the good ones too."""
+    stem, ext = os.path.splitext(app_path)
+    return stem + ".new" + ext
+
+
 def stage(dmg_path, app_path, log=print, expected_version=None):
     """Copy the new bundle out of the disk image, beside the installed one.
 
@@ -558,12 +623,13 @@ def stage(dmg_path, app_path, log=print, expected_version=None):
     except UpdateError:
         _detach(mount)       # in case it half-attached; removes the folder
         raise
-    staged = app_path + ".new"
+    staged = staged_path(app_path)
     try:
         src = os.path.join(mount, "StreamSync.app")
         if not os.path.isdir(src):
             raise UpdateError("The disk image does not contain StreamSync.app.")
-        shutil.rmtree(staged, ignore_errors=True)
+        for left in (staged, app_path + ".new"):      # (its name up to 2.0.11)
+            shutil.rmtree(left, ignore_errors=True)
         log("Copying the new version into place...")
         try:
             subprocess.run(["/usr/bin/ditto", src, staged], check=True,
@@ -610,7 +676,23 @@ def stage(dmg_path, app_path, log=print, expected_version=None):
             raise UpdateError(
                 f"The downloaded app reports version {bundle_ver or 'unknown'}, "
                 f"expected {expected_version}. Refusing to install it.")
+
+    log("Checking that it starts...")
+    try:
+        verify_starts(staged)
+    except UpdateError:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
     return staged
+
+
+def _bundle_version(app_path):
+    """The version an .app says it is, or None."""
+    try:
+        with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as f:
+            return plistlib.load(f).get("CFBundleShortVersionString")
+    except Exception:                # only for the note: no reason to stop
+        return None
 
 
 def swap_and_relaunch(app_path, staged, tries=SWAP_TRIES):
@@ -622,11 +704,44 @@ def swap_and_relaunch(app_path, staged, tries=SWAP_TRIES):
     subprocess.Popen(["/bin/sh", script, str(os.getpid()), app_path, staged, str(int(tries))],
                      start_new_session=True,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    note_update(_bundle_version(staged))
 
 
 # The installer's own switches: no wizard and no prompts, no reboot, and
-# /relaunch=1 tells installer/StreamSync.iss to start the new version.
+# /relaunch=1 tells installer/StreamSync.iss to start StreamSync again when
+# it is done, the old version if the new one did not go in.
 SETUP_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/relaunch=1"]
+# What the installer did, step by step: the only record of why one failed.
+SETUP_LOG = os.path.join(os.path.expanduser("~"), ".streamsync", "update-install.log")
+# The line in it that means the installer is under way, and will open
+# StreamSync again however it ends (InitializeSetup in StreamSync.iss).
+# Until then it can still be stopped - by an antivirus, or for want of room
+# to unpack itself - with nothing to say so but this app, which therefore
+# stays open for it, this long at most. With no log to read, a second.
+SETUP_READY = "This installer opens StreamSync again"
+SETUP_SETTLES = 15.0
+SETUP_SETTLES_UNSEEN = 1.0
+
+
+def _setup_log_arg(path=None):
+    """The switch that keeps the installer's log, or none: an installer that
+    cannot write the log it was asked for refuses to install."""
+    path = path or SETUP_LOG
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w"):
+            pass
+    except OSError:
+        return []
+    return [f"/LOG={path}"]
+
+
+def _setup_ready(log_arg):
+    try:
+        with open(log_arg[0].split("=", 1)[1], encoding="utf-8", errors="replace") as f:
+            return SETUP_READY in f.read()
+    except (OSError, IndexError):
+        return False
 
 
 def install_and_relaunch_windows(setup_path):
@@ -639,11 +754,68 @@ def install_and_relaunch_windows(setup_path):
     replaced. A file the app downloaded itself carries no mark of the web,
     so SmartScreen does not stop the installer the way it may stop a
     first install from the browser.
+
+    Raises UpdateError, with the app still open, if the installer cannot
+    be started or stops before it is under way (SETUP_READY). After that
+    the installer answers for the app: it starts StreamSync again however
+    it ends.
     """
     detached = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
-    subprocess.Popen([setup_path] + SETUP_ARGS, creationflags=detached,
-                     close_fds=True, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL)
+    # Before the installer starts: it can have closed the app a moment later.
+    note_update(asset_version(os.path.basename(setup_path)))
+    log_arg = _setup_log_arg()
+    try:
+        setup = subprocess.Popen([setup_path] + SETUP_ARGS + log_arg, env=_fresh_env(),
+                                 creationflags=detached, close_fds=True,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        _unlink_quiet(UPDATE_NOTE)
+        raise UpdateError(f"Windows could not start the installer.\n\n{e}") from e
+    until = time.monotonic() + (SETUP_SETTLES if log_arg else SETUP_SETTLES_UNSEEN)
+    while time.monotonic() < until and not _setup_ready(log_arg):
+        if setup.poll():
+            _unlink_quiet(UPDATE_NOTE)
+            raise UpdateError("The installer stopped as soon as it started "
+                              f"(exit code {setup.returncode}).")
+        time.sleep(0.05)
+
+
+# ------------------------------------------------------ did it go in?
+
+# The app closes for its update, so whether it worked is only known to the
+# next one that opens: it is the version the note names, or it is not.
+UPDATE_NOTE = os.path.join(os.path.expanduser("~"), ".streamsync", "updating.json")
+
+
+def note_update(version, path=None):
+    """Write down the version the app is about to close for. Only a note:
+    an update never fails for want of it."""
+    path = path or UPDATE_NOTE
+    if not version:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"from": __version__, "to": str(version)}, f)
+    except OSError:
+        pass
+
+
+def finished_update(path=None, current=__version__):
+    """(version, went_in) for the update the app last closed for, or None if it
+    closed for none. The note goes as it is read, so this answers once."""
+    path = path or UPDATE_NOTE
+    try:
+        with open(path, encoding="utf-8") as f:
+            version = json.load(f)["to"]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        version = None               # damaged: no telling, so nothing is said
+    _unlink_quiet(path)
+    if not isinstance(version, str) or not version:
+        return None
+    return version, not is_newer(version, current)
 
 
 # ------------------------------------------------------------ old downloads

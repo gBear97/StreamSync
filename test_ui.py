@@ -716,6 +716,7 @@ class Env:
         import audio_capture
         import controller
         import diagnostics
+        import updater
         from ui import shell
         self.tk, self.shell, self.controller = tk, shell, controller
         if sys.platform == "win32":
@@ -732,6 +733,7 @@ class Env:
         controller.CONFIG_PATH = self.config
         diagnostics.LOG_DIR = str(self.work)
         diagnostics.LOG_FILE = str(self.work / "streamsync.log")
+        updater.UPDATE_NOTE = str(self.work / "updating.json")    # not this user's own
         self.film = self.work / FILM_NAME
         self.film.write_bytes(b"")
 
@@ -1822,6 +1824,48 @@ def failed_restore(env):
         drop_afters(root)
 
 
+def update_that_did_not_go_in(env):
+    """The old version, opened again after its update failed, on an app of
+    its own: the window that says so is up without anyone asking."""
+    import updater
+    env.write_config({"check_updates": False})
+    updater.note_update("99.0.0")
+    root, app = env.make()
+    try:
+        end = time.monotonic() + 10
+        while app._update_dialog is None and time.monotonic() < end:
+            pump(root, 0.2)
+        d = app._update_dialog
+        check("a failed update is said at the next start", d is not None and d.view, "failed")
+        if d is not None:
+            check_in("and which one", "StreamSync closed to install 99.0.0", texts(d.win))
+        check("once: the note is gone", os.path.exists(updater.UPDATE_NOTE), False)
+    finally:
+        app._on_close()
+        drop_afters(root)
+
+
+def starts():
+    """streamsync.py --starts, as an update asks a new version."""
+    if sys.platform not in ("win32", "darwin"):
+        return                       # the app has no platform to load elsewhere
+    with tempfile.TemporaryDirectory() as home:
+        broken = Path(home) / "broken"
+        broken.mkdir()
+        (broken / "numpy.py").write_text("raise ImportError('a file is missing (test)')\n")
+        for label, extra, want in (("a whole version starts", {}, 0),
+                                   ("one with a part missing does not",
+                                    {"PYTHONPATH": str(broken)}, 1),
+                                   ("nor one whose ffmpeg is gone",
+                                    {"IMAGEIO_FFMPEG_EXE": str(broken / "gone.exe")}, 1)):
+            env = dict(os.environ, HOME=home, USERPROFILE=home, **extra)
+            answer = Path(home) / f"answer {want}.txt"
+            run = subprocess.run([sys.executable, str(HERE / "streamsync.py"), "--starts",
+                                  str(answer)],
+                                 env=env, capture_output=True, text=True, timeout=120)
+            check(f"--starts: {label}", (run.returncode, answer.read_text()), (want, str(want)))
+
+
 def with_display(env):
     import tkinter as tk
     if sys.platform == "win32":
@@ -1860,6 +1904,7 @@ def with_display(env):
             pass
         drop_afters(root)
     phase("a film that cannot be reopened", failed_restore, env)
+    phase("an update that did not go in", update_that_did_not_go_in, env)
     check("no unexpected message boxes",
           [b for b in env.boxes if "VLC could not start" not in str(b[2])], [])
     check("Tk callback and thread errors", env.errors, [])
@@ -1871,6 +1916,7 @@ def main():
     phase("adapters", adapters_complete)
     phase("contract", contract_holds)
     phase("selftest config", selftest_config)
+    phase("--starts", starts)
     env = phase("setup", Env)
     ran = False
     if env is not None:
