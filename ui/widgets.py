@@ -20,6 +20,8 @@ Rules every control here keeps:
   drops the trace when it is destroyed. Nothing outside this module traces.
 """
 
+import itertools
+import re
 import tkinter as tk
 import tkinter.font as tkfont
 
@@ -57,6 +59,83 @@ def _cut(text, measure, width_px):
         else:
             hi = mid - 1
     return text[:lo].rstrip() + "…"
+
+
+# An aside: "(score 4.2, peak z 9)". The messages' own end a clause; what is
+# in brackets inside a file's name does not ("Example Film (1999) 1080p.mkv",
+# "Example Film (1999).mkv"), and a year is never one.
+_ASIDE = re.compile(r" \((?!\d{4}\))[^()]*\)(?=[.,;:]+(?:\s|$)|$)")
+# Where a message comes apart: after a sentence, and after a clause ending
+# in a semicolon.
+_PIECE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])|(?<=;)\s+")
+MAX_PIECES = 7               # a longer message keeps its first and its last ones
+
+
+def shorten(text, fits):
+    """`text`, or the most useful part of it for which fits(part) is true.
+
+    The engine's messages say what happened and then what to try ("Weak
+    match - NOT applied, ... try a louder scene."), and a label that is
+    simply too small drops the end: the very part worth reading. So the
+    asides in brackets go first, then whole sentences and clauses: of the
+    ones that fit together the longest stay, in their order. What happened
+    counts half, as the sync-state row says that too. A single sentence
+    that is too long by itself (a path in an error) loses its middle."""
+    if not text or fits(text):
+        return text
+    text = _ASIDE.sub("", text)
+    if fits(text):
+        return text
+    pieces = _PIECE.split(text)
+    if len(pieces) > MAX_PIECES:
+        pieces = pieces[:1] + pieces[1 - MAX_PIECES:]
+    best, best_worth = "", 0
+    for n in range(len(pieces) - 1, 0, -1):
+        for kept in itertools.combinations(range(len(pieces)), n):
+            worth = sum(len(pieces[i]) / (2 if i == 0 else 1) for i in kept)
+            if worth > best_worth:
+                part = " ".join(_opened(pieces, i, kept) for i in kept)
+                part = part[:-1] + "." if part.endswith(";") else part
+                if fits(part):
+                    best, best_worth = part, worth
+    if best:
+        return best
+    lo, hi = 0, len(text)        # the most characters that fit, a third of them from the start
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(_middle_cut(text, mid)):
+            lo = mid
+        else:
+            hi = mid - 1
+    return _middle_cut(text, lo)
+
+
+def _opened(pieces, i, kept):
+    """Piece i, with a capital if the clause it followed was dropped."""
+    piece = pieces[i]
+    if i and i - 1 not in kept:
+        return piece[:1].upper() + piece[1:]
+    return piece
+
+
+def _middle_cut(text, n):
+    if n >= len(text):
+        return text
+    head = n // 3
+    tail = n - head
+    return text[:head].rstrip() + "…" + (text[-tail:].lstrip() if tail else "")
+
+
+def fit_lines(label, text, lines=2):
+    """Give a wrapping tk.Label `text`, shortened to what `lines` lines at
+    its wraplength hold (see shorten)."""
+    room = lines * int(label.tk.call("font", "metrics", label.cget("font"), "-displayof",
+                                     label, "-linespace"))
+
+    def fits(part):
+        label.config(text=part, height=0)    # its requested height is current at once
+        return label.winfo_reqheight() <= room
+    label.config(text=shorten(text, fits))
 
 
 def _bg_of(master):
@@ -263,8 +342,9 @@ class _Control(_Drawn):
     Disabled draws the disabled look, shows the plain cursor and takes the
     control out of the Tab order; enabling restores the constructor's
     takefocus and cursor. A click (press and release over the control),
-    Return or KP_Enter activates it; Space does not, as it is the pause
-    key."""
+    Return, KP_Enter or Space activates it - Space only in a window that
+    has no use for it itself: in the main window it is the pause key,
+    whatever has the focus."""
 
     _OWN = ("state", "command", "takefocus", "cursor")
 
@@ -281,6 +361,7 @@ class _Control(_Drawn):
         self.bind("<ButtonRelease-1>", self._release, add="+")
         self.bind("<Return>", lambda e: self._key(), add="+")
         self.bind("<KP_Enter>", lambda e: self._key(), add="+")
+        self.bind("<space>", lambda e: self._space(), add="+")
 
     def _enabled(self):
         return self._state != "disabled"
@@ -330,6 +411,13 @@ class _Control(_Drawn):
             self._activate()
         return "break"
 
+    def _space(self):
+        # The window's own binding (Shell._bind_keys) comes after this one:
+        # where there is one, it gets the key.
+        if self.winfo_toplevel().bind("<space>"):
+            return None
+        return self._key()
+
     def _activate(self):
         self.invoke()
 
@@ -366,8 +454,8 @@ class FlatButton(_Control):
     invoke() runs the command on the next event-loop pass, never inside
     the click. `state` is the button's own and never reaches the Canvas's
     -state; disabled also takes it out of the Tab order. Return and
-    KP_Enter invoke a focused button; Space does not, as it is the pause
-    key. A focused button draws a ring; a link with no room beside its
+    KP_Enter invoke a focused button, and Space does where it is not the
+    pause key. A focused button draws a ring; a link with no room beside its
     text for one (padx 0, in a sentence) thickens its underline instead.
 
     Beyond the design's options: `padx` (the inner padding each side),

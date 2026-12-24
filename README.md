@@ -190,7 +190,9 @@ Update a checkout with `git pull`.
 2. **Open film...** - pick your local copy of the film.
 3. Optionally type a rough position under **Settings > Start searching
    near** (e.g. `1:23:00`): a sync then searches 2 minutes either side of
-   it instead of the whole film.
+   it instead of the whole film. While it is set, the button reads **Sync
+   near 1:23:00**, with **Clear** beside it. It goes by itself once a sync
+   has found the stream, or when you open another film.
 4. Hit **Sync to stream**. It takes the last ~6 s of stream audio, finds
    the moment, and starts playback there. The film's own sound is muted by
    default - the stream provides the sound. (StreamSync keeps listening
@@ -281,6 +283,8 @@ every**, 10 s at the least):
   the film *should* be, so it is kept.
 - If checks keep failing the same way, auto mode turns itself off and
   says why.
+- The switch is remembered: left on, it is on again at the next start,
+  and the checks begin once a film is playing.
 
 Following the stream's pauses is no longer part of this: that is
 **Pause with the stream**, below, which listens all the time rather than
@@ -304,7 +308,8 @@ says what it hears:
   (**Hearing the film**). If that sound arrives more than 0.1 s early
   or late, the film is moved onto it;
 - where the film has sound and the stream does not carry it, the film
-  pauses (**Stream paused**), whatever the streamer is saying.
+  pauses (**Paused - can't hear the film in the stream**), whatever the
+  streamer is saying.
 
 If your copy's soundtrack is 5.1 or 7.1 and the stream's copy of the film
 sounds different from yours - another release, its music laid in a
@@ -385,8 +390,10 @@ pause you make yourself shows the stream at once.
 
 - **Windows**: pick the browser window under **Stream window** (Refresh
   lists open windows; *Automatic* picks a Twitch or Kick window, or the
-  browser window if only one is open). The window is restored, then
-  minimized again. "Piping" the stream's video into the app isn't
+  browser window if only one is open). The window is brought forward,
+  then put back as it was: minimized again if it was minimized, else left
+  open, on your other monitor or behind the film and whatever else was in
+  front of it. "Piping" the stream's video into the app isn't
   possible while the window is minimized - Windows doesn't render
   minimized windows - so restoring the real window is both the cheapest
   and the only way to show it.

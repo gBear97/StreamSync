@@ -6,9 +6,10 @@
   -fullscreen always picks the primary one), through windowctl.
 - The fullscreen bar and the volume OSD are hooked so a click on them
   leaves the film the active window (windowctl.no_activate_on_click).
-- The stream-pause swap restores the stream's browser window and
-  minimizes it again, and puts the film's window back exactly where it
-  was, through windowctl. Each step is a "swap: ..." line in the log.
+- The stream-pause swap raises the stream's browser window and puts it
+  back as it was - minimized, or behind the windows it was behind - and
+  puts the film's window back exactly where it was, through windowctl.
+  Each step is a "swap: ..." line in the log.
 - An update runs the downloaded installer, which takes over once the app
   has quit.
 
@@ -107,6 +108,7 @@ class Adapter(adapter.PlatformAdapter):
         self.stream_hwnd = None      # user-pinned stream browser window (stream_window != "")
         self._found_hwnd = None      # stream window last found, the user's pick or not
         self._swapped_hwnd = None    # stream window restored by the active pause swap
+        self._swapped_above = None   # ...the windows it was behind (None: it was minimized)
         self._measure_hwnd = None    # stream window unminimized by picture timing
         self._win_map = {}
         self._ext_hwnd = None
@@ -126,13 +128,24 @@ class Adapter(adapter.PlatformAdapter):
     def _present_root(self):
         # A restored film's window is shown while the app is built, and it
         # can come up over the main window: put the main window back on
-        # top, with the keyboard.
+        # top, with the keyboard. Windows opens each new window a little
+        # further down and right, which on a small screen leaves the
+        # footer under the taskbar: it is moved clear of it.
         try:
             self.root.update_idletasks()
+            at = windowctl.into_work_area(int(self.root.frame(), 16))
+            if at is not None:
+                self.root.geometry(f"+{at[0]}+{at[1]}")
             self.root.lift()
             self.root.focus_force()
         except Exception:
             pass
+
+    def _window_room(self):
+        try:
+            return windowctl.room_inside(self.root.winfo_id())
+        except Exception:
+            return None
 
     def _present(self, toplevel):
         pass                         # a new Toplevel draws itself here
@@ -361,6 +374,10 @@ class Adapter(adapter.PlatformAdapter):
                                      "Settings > Stream window (Refresh lists what's open).")
                     return
                 self._found_hwnd = hwnd
+                # How it is now is how it goes back. (One that picture
+                # timing has up at the moment was minimized before that.)
+                minimized = windowctl.is_minimized(hwnd) or hwnd == self._measure_hwnd
+                above = None if minimized else windowctl.windows_above(hwnd)
                 hid_embedded = False
                 hid_ext = None
                 if self.player is self.embedded:
@@ -390,12 +407,17 @@ class Adapter(adapter.PlatformAdapter):
                         except Exception:
                             pass
                     raise
-                self._swapped_hwnd = hwnd
+                self._swapped_hwnd, self._swapped_above = hwnd, above
                 self._swapped = True
-                diagnostics.log(f"swap: stream window {_named(hwnd)} restored")
+                diagnostics.log(f"swap: stream window {_named(hwnd)} "
+                                + ("restored" if minimized else "brought forward"))
             else:
                 swapped, self._swapped_hwnd = self._swapped_hwnd, None
-                if swapped and windowctl.is_valid(swapped):
+                above, self._swapped_above = self._swapped_above, None
+                if not (swapped and windowctl.is_valid(swapped)):
+                    swapped = None
+                    diagnostics.log("swap: the stream window has gone; nothing to put back")
+                elif above is None:
                     try:
                         windowctl.minimize(swapped)
                         diagnostics.log(f"swap: stream window {_named(swapped)} "
@@ -403,8 +425,6 @@ class Adapter(adapter.PlatformAdapter):
                     except Exception as e:
                         diagnostics.log(f"swap: minimizing stream window "
                                         f"{_named(swapped)} failed: {e}")
-                else:
-                    diagnostics.log("swap: the stream window has gone; nothing to minimize")
                 saved, self._film_placement = self._film_placement, None
                 try:
                     if self.player is self.embedded:
@@ -412,6 +432,19 @@ class Adapter(adapter.PlatformAdapter):
                     elif self._ext_hwnd and windowctl.is_valid(self._ext_hwnd):
                         windowctl.restore(self._ext_hwnd)
                         diagnostics.log(f"swap: VLC window {_named(self._ext_hwnd)} restored")
+                    if swapped and above is not None:
+                        # It was up before the pause - on another monitor, or
+                        # behind the film - and minimized here it was gone
+                        # from both. Now that the film is back, it goes
+                        # behind what it was behind.
+                        windowctl.put_behind(swapped, above)
+                        # Minimizing it also passed the keyboard on. Windows
+                        # may refuse the film the keyboard while the browser
+                        # has it, so the log says who does.
+                        fg = windowctl.foreground()
+                        diagnostics.log(f"swap: stream window {_named(swapped)} left up, "
+                                        "as before the pause; the keyboard is with "
+                                        + (_named(fg) if fg else "no window"))
                 finally:
                     self._swapped = False
         except Exception as e:

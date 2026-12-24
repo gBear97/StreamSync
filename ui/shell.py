@@ -15,6 +15,8 @@ put together from the ui mixins and the platform's adapter, and main().
 `python -m ui.shell` runs it without streamsync.py's dependency gate.
 """
 
+import collections
+import math
 import os
 import queue
 import shutil
@@ -39,13 +41,24 @@ import session
 from players import VLCError
 from ui import adapter, dialogs, mainwin, theme, update, video
 
+NOTE_FOR = 30.0              # s a line about a drift correction stays: time to read it. It
+                             # used to stand until the next message, two hours later
+LOCK_FRESH = 30.0            # s the sync row goes by the engine's last word on how exactly
+                             # the film is held; quiet scenes give it nothing to measure
+LOCK_LOOKS = 3               # ...and it is the worst of this many words that shows,
+LOCK_STEPS = (5, 10, 20, 50, 100)    # ...in ms, rounded up to one of these: the row should
+                             # say something steady. Past the last, the film is not in step
+LOCK_FLOOR_VLC = 20          # ms, the least it says for the VLC app: where that one is comes
+                             # over HTTP and is known to 10-20 ms, however exact the match
+
 
 class Shell(adapter.PlatformAdapter):
     """The logic both platforms share. PlatformAdapter's stubs sit last in
     the App's method order, behind the platform's real ones."""
 
     HANDLERS = {   # kind -> method name, looked up on the instance at dispatch time
-        "status": "_set_status", "session": "_on_session_text", "swap": "_stream_swap",
+        "status": "_on_status", "notice": "_set_status",
+        "session": "_on_session_text", "swap": "_stream_swap",
         "swapdone": "_swap_done", "devices": "_apply_devices", "apps": "_apply_stream_list",
         "mics": "_on_mics", "film_info": "_on_film_info", "busy_off": "_on_busy_off",
         "auto_off": "_on_auto_off", "synced": "_on_synced", "picture": "_on_picture",
@@ -54,7 +67,7 @@ class Shell(adapter.PlatformAdapter):
         "update_installing": "_on_update_installing", "update_ready": "_on_update_ready",
         "update_failed": "_on_update_failed", "update_cancelled": "_on_update_cancelled",
         "hosting": "_on_hosting", "hosting_ready": "_on_hosting_ready",
-        "hosting_failed": "_on_hosting_failed", "watch": "_on_watch"}
+        "hosting_failed": "_on_hosting_failed", "watch": "_on_watch", "lock": "_on_lock"}
 
     TEXT_CLASSES = {"Entry", "TEntry", "Text", "Spinbox", "TSpinbox", "TCombobox"}
 
@@ -72,6 +85,12 @@ class Shell(adapter.PlatformAdapter):
         self._device_items = []
         self._sync_state = "none"
         self._synced_at = None       # monotonic time of the last sync that moved the film
+        self._sync_at = None         # the stream position the sync row gives
+        self._lock = collections.deque(maxlen=LOCK_LOOKS)  # (perf time, s off): held in step
+        self._lock_after = 0.0       # words on it from before this perf time are out of date
+        self._status_syncs = False   # the status line is the engine's, about syncing
+        self._status_until = None    # monotonic time it goes by itself, for a passing note
+        self._film_path = None       # the film _film_loaded last saw
         self._party_live = False
         self._session_text = ""
         self._party_code = ""        # Join's session code, kept while Watch party is closed
@@ -171,7 +190,7 @@ class Shell(adapter.PlatformAdapter):
 
     def _choose_file(self):
         if self.ctl.busy:
-            self._set_status("Wait for the current sync to finish before opening another film.")
+            self._set_status("Wait for the current sync to finish, or stop it, before opening another film.")
             return
         if self.ctl.session_running():
             self._set_status("Leave the watch party before opening another film.")
@@ -183,7 +202,7 @@ class Shell(adapter.PlatformAdapter):
         if self._closing or not path:
             return
         if self.ctl.busy:
-            self._set_status("Wait for the current sync to finish before opening another film.")
+            self._set_status("Wait for the current sync to finish, or stop it, before opening another film.")
             return
         if self.ctl.session_running():
             self._set_status("Leave the watch party before opening another film.")
@@ -211,6 +230,9 @@ class Shell(adapter.PlatformAdapter):
         self._save_config()
 
     def _film_loaded(self, path):
+        before, self._film_path = self._film_path, path
+        if before is not None and before != path:
+            self._set_hint("")       # it was a place in the other film
         self._film_length = None
         self._pos = (None, None)
         self._synced_at = None
@@ -240,8 +262,26 @@ class Shell(adapter.PlatformAdapter):
         self._film_length = seconds
         self._show_film(Path(path).name, seconds)
 
+    def _player_kept(self):
+        """Why the player cannot be changed now, or "". A sync under way, or
+        a party that has the film, goes on moving the player it began with:
+        changed under it, the new one stood wherever it was while the
+        window said "Synced"."""
+        if self.ctl.busy:
+            return "Wait for the current sync to finish, or stop it, before changing the player."
+        if self.ctl.session_running():
+            return "Leave the watch party before changing the player."
+        return ""
+
     def _apply_player_choice(self):
         parent = self._settings.win if self._settings is not None else self.root
+        why = self._player_kept()
+        if self._settings is not None:
+            self._settings.set_player_note(why)    # the status line is behind Settings
+        if why:
+            self.player_var.set("embedded" if self.player is self.embedded else "external")
+            self._set_status(why)
+            return
         if self.player_var.get() == "external":
             err = self.ctl.use_external(self.mute_var.get())
             if err:
@@ -262,6 +302,7 @@ class Shell(adapter.PlatformAdapter):
             # use_external() already passes mute to its spawn thread; skip a
             # redundant blocking HTTP set_mute call on the Tk thread.
             self._show_mute()
+            self._set_sync_state("none")     # VLC starts where it starts: sync it
             self._save_config()
             return
         try:
@@ -278,6 +319,7 @@ class Shell(adapter.PlatformAdapter):
             # never got a window, and one closed meanwhile stays shut.
             self._show_video_window()
             self._show_film(Path(self.ctl.video_path).name, self._film_length)  # the player's name
+        self._set_sync_state("none")         # it sat paused while VLC played
         self._on_mute_toggle()
         self._save_config()
 
@@ -312,16 +354,51 @@ class Shell(adapter.PlatformAdapter):
             self._set_busy(True)
         return bool(started)
 
+    def _sync_pressed(self):
+        """The main window's Sync button, which stops the sync while one runs:
+        through a whole long film, and then its other soundtracks, a sync that
+        finds nothing takes minutes. The button is back with "busy_off"."""
+        if self.ctl.busy:
+            if self.ctl.stop_sync():
+                self.sync_btn.config(state="disabled")
+                self._set_sync_state("stopped")     # not "failed", by busy_off
+        else:
+            self._sync()
+
     def _resync(self):
         return self._sync(resync=True)
+
+    def _set_hint(self, text):
+        """Settings' "Start searching near" ("" for the whole film): saved,
+        and said on the Sync button. It is a place in one film, for a
+        stream that has yet to be found there, so another film clears it,
+        and so does a sync that found the stream. Left behind and out of
+        sight, it sent a later sync to the wrong stretch."""
+        was = self.hint_var.get()
+        if text == was:
+            return
+        self.hint_var.set(text)
+        self._show_hint(text)
+        if self._settings is not None:
+            self._settings.hint_changed(was, text)
+        self._save_config()
+
+    def _clear_hint(self):
+        """The main window's Clear, beside Sync."""
+        self._set_hint("")
+        if not self.ctl.busy:                # a sync's own lines go first
+            self._set_status("The next sync searches the whole film.")
 
     def _set_busy(self, on):
         # the fullscreen bar's too, whichever button started it (PR 31's
         # review: a second sync from the bar used to start under the first)
         state = "disabled" if on else "normal"
-        for b in (self.sync_btn, self.resync_btn, self._fs_resync, self._fs_full):
+        for b in (self.resync_btn, self._fs_resync, self._fs_full):
             b.config(state=state)
+        self.sync_btn.config(state="normal")       # it is Stop meanwhile (_sync_pressed)
+        self._show_stop(on)
         if on:
+            self._drop_lock()
             self._sync_state = "syncing"
             self._show_sync_state("syncing")
 
@@ -334,6 +411,12 @@ class Shell(adapter.PlatformAdapter):
 
     def _on_synced(self, info):
         """A sync, an auto check or a resume decided on a match."""
+        source = info["source"]
+        if self._sync_state == "syncing" and source != "sync":
+            # An auto check that ended just as a sync was started: its
+            # "Synced" stood in the row while the sync ran, and still did
+            # once that had failed.
+            return
         # where the stream is now: the match was heard at perf_counter `at`
         at = info["match"] + max(0.0, time.perf_counter() - info["at"])
         if info["trusted"]:
@@ -343,20 +426,85 @@ class Shell(adapter.PlatformAdapter):
         else:
             state = "missed"         # the film was left where it was
         self._synced_at = time.monotonic() if state != "missed" else None
+        if info["applied"]:
+            self._drop_lock()        # it was off, and is somewhere else now
         headline = self._set_sync_state(state, at)
-        if info["trusted"] and info["applied"] and info["source"] == "sync":
+        if not info["trusted"]:
+            # the status just said so, with what to try; the bar shows it too
+            if not self._status_text:
+                self._fs_say(headline)
+            return
+        if source == "sync":
             # the state row says it all now; the score stays in the log
-            self._set_status("")
-        self._fs_status.config(text=headline)
+            self._drop_status()
+            self._set_hint("")
+        elif source == "auto" and info["applied"] and self._status_syncs:
+            # the line that came just before says by how much it was moved
+            self._status_until = time.monotonic() + NOTE_FOR
+        elif self._status_syncs:
+            self._drop_status()      # "Weak match", "Sync failed": it is found now
+        self._fs_say(headline)
 
     def _set_sync_state(self, state, at=None):
         """The sync-state row, and the 'ago' that goes with it; returns its
-        headline."""
-        self._sync_state = state
+        headline. While the engine holds the film in step, "synced" reads
+        by how much instead."""
+        if state != "synced":
+            self._drop_lock()
+        self._sync_state, self._sync_at = state, at
         headline = self._show_sync_state(state, at)
+        if self._lock:
+            self._show_lock(self._lock_ms())
         self._ago_shown = None       # recomputed now, not at the next tick
         self._tick_ago()
         return headline
+
+    def _on_lock(self, info):
+        """queue: how exactly the film is held in step with the stream:
+        {"error": s, "at": perf_counter when that was so, "locked": bool}.
+        Said in the sync-state row, and only there."""
+        if self._sync_state in ("none", "syncing") or info["at"] < self._lock_after:
+            return                   # from before the film was moved, paused or synced anew
+        error = info["error"]
+        if (not info["locked"] or error is None or not math.isfinite(error)
+                or abs(error) * 1000 > LOCK_STEPS[-1]):
+            if self._lock:
+                self._lock.clear()
+                self._set_sync_state(self._sync_state, self._sync_at)
+            return
+        self._lock.append((info["at"], abs(error)))
+        was = self._sync_state
+        if was in ("missed", "failed", "stopped", "moved"):
+            # A resync that found nothing left the film where it was, in
+            # step, and a jump back can land there: the row stayed red over
+            # a film that was held. Where the stream was is not known here.
+            self._sync_at, self._synced_at = None, time.monotonic()
+        headline = self._set_sync_state("synced", self._sync_at)
+        if was != "synced":
+            if self._status_syncs:
+                self._drop_status()  # the guess was right, or the failure is over
+            if not self._status_text:
+                self._fs_say(headline)
+
+    def _lock_ms(self):
+        worst = max(off for _, off in self._lock) * 1000
+        if self.player is not self.embedded:
+            worst = max(worst, LOCK_FLOOR_VLC)
+        return next(ms for ms in LOCK_STEPS if worst <= ms)
+
+    def _drop_lock(self):
+        """The film was moved, paused or is being synced: what the engine
+        said of how it is held, and may still have in the queue, is over."""
+        self._lock.clear()
+        self._lock_after = time.perf_counter()
+
+    def _film_stopped(self):
+        """The film is paused, so not in step: the row gives the last sync
+        again."""
+        held = bool(self._lock)
+        self._drop_lock()
+        if held:
+            self._set_sync_state(self._sync_state, self._sync_at)
 
     def _on_auto_toggle(self):
         try:
@@ -381,6 +529,8 @@ class Shell(adapter.PlatformAdapter):
         """queue: the watcher's state changed; its line goes under the
         switch."""
         self._show_watch_line(text)
+        if key in ("paused", "byhand"):
+            self._film_stopped()
 
     def _on_auto_off(self, text):
         # auto mode gave up (details in the log): untick it
@@ -499,6 +649,8 @@ class Shell(adapter.PlatformAdapter):
             except Exception:
                 was_stopped = False
         self.player.toggle_pause()
+        if was_playing:
+            self._film_stopped()
         if was_stopped:
             try:
                 self.ctl.set_mute(self.mute_var.get())
@@ -559,7 +711,7 @@ class Shell(adapter.PlatformAdapter):
 
     def _mark_moved(self):
         if self._sync_state in ("synced", "weak"):
-            self._fs_status.config(text=self._set_sync_state("moved"))
+            self._fs_say(self._set_sync_state("moved"))
 
     # --- keys -----------------------------------------------------------------
 
@@ -730,7 +882,7 @@ class Shell(adapter.PlatformAdapter):
                 names = audio_capture.list_speakers()
                 default = audio_capture.default_speaker_name()
             except Exception as e:
-                self.q.put(("status", f"Could not list audio devices: {e}"))
+                self.q.put(("notice", f"Could not list audio devices: {e}"))
                 return
             self.q.put(("devices", [f"(default) {default}"] + names))
         threading.Thread(target=work, daemon=True).start()
@@ -819,9 +971,25 @@ class Shell(adapter.PlatformAdapter):
     # --- plumbing ------------------------------------------------------------------
 
     def _set_status(self, text):
-        self.status_lbl.config(text=text)
-        self._fs_status.config(text=text)    # readable in fullscreen too
-        self._show_status_line(bool(text))
+        self._status_syncs, self._status_until = False, None
+        self._show_status_line(text)
+        self._fs_say(text)                   # readable in fullscreen too
+
+    def _on_status(self, text):
+        """queue: a line from the engine. All of its lines are about finding
+        the stream or playing the film, so a good match later puts them out
+        of date (_on_synced) - unlike the app's own, "notice" among them."""
+        self._set_status(text)
+        self._status_syncs = True
+
+    def _drop_status(self):
+        """Clear the status line; the bar's too, unless that has moved on to
+        a sync's headline."""
+        said = self._status_text
+        self._status_syncs, self._status_until = False, None
+        self._show_status_line("")
+        if self._fs_said == said:
+            self._fs_say("")
 
     def _poll_queue(self):
         try:
@@ -862,6 +1030,11 @@ class Shell(adapter.PlatformAdapter):
             self.root.after(700, self._tick_time)
 
     def _tick_status(self):
+        if self._status_until is not None and time.monotonic() >= self._status_until:
+            self._drop_status()
+        if self._lock and time.perf_counter() - self._lock[-1][0] > LOCK_FRESH:
+            self._lock.clear()
+            self._set_sync_state(self._sync_state, self._sync_at)
         self._tick_ago()
         # a session that ended by itself (a host gone, the relay down)
         live = self.ctl.session_running()
@@ -877,7 +1050,8 @@ class Shell(adapter.PlatformAdapter):
         self._tick_subtitle()
 
     def _tick_ago(self):
-        if self._sync_state in ("synced", "weak") and self._synced_at is not None:
+        if (self._sync_state in ("synced", "weak") and self._synced_at is not None
+                and not self._lock):
             s = int(time.monotonic() - self._synced_at)
             ago = f"{s} s ago" if s < 60 else f"{s // 60} min ago"
         else:
@@ -906,7 +1080,8 @@ class Shell(adapter.PlatformAdapter):
         self._show_subtitle(text)
 
     def _save_config(self):
-        self.ctl.save_config({"hint": self.hint_var.get(), "player": self.player_var.get(),
+        self.ctl.save_config({"hint": self.hint_var.get(), "auto": bool(self.auto_var.get()),
+                              "player": self.player_var.get(),
                               "swap": self.swap_var.get(), "stream_window": self.stream_window,
                               "check_updates": bool(self.check_updates_var.get())})
 
@@ -922,12 +1097,25 @@ class Shell(adapter.PlatformAdapter):
                 self.ctl.load_file(path)          # on failure ctl.video_path stays None
             except VLCError as e:
                 self.video_win.withdraw()         # no film in it: FirstRun shows, with the reason
+                self.ctl.missing_film = path      # (still the saved one, to try next time)
                 self._set_status(f"Could not reopen {Path(path).name}: {e}")
             else:
                 self._film_loaded(path)
-        if cfg.get("hint"):
-            self.hint_var.set(cfg["hint"])
+        elif isinstance(getattr(self.ctl, "missing_film", None), str):
+            self._set_status(f"Can't find {Path(self.ctl.missing_film).name} - is its drive "
+                             "connected? Connect it and start StreamSync again, or open "
+                             "another film.")
+        hint = cfg.get("hint")
+        if self.ctl.video_path and isinstance(hint, str) and hint:
+            # with its film only: it is a place in that one
+            self.hint_var.set(hint)
+            self._show_hint(hint)
         self.interval_var.set(self.ctl.auto_interval)
+        if cfg.get("auto"):
+            # not by set_auto, which says "checking every 30 s": the checks
+            # wait for a film that plays (ctl's auto loop)
+            self.auto_var.set(True)
+            self.ctl.auto_enabled = True
         self.watch_var.set(self.ctl.watch_enabled)
         self.watch_rule_var.set(self.ctl.watch_rule)
         self.line_up_var.set(self.ctl.line_up)

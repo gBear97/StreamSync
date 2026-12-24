@@ -111,6 +111,14 @@ class PlatformAdapter:
         """Every dialog calls this once it is built and has registered
         itself on the app. Default: nothing."""
 
+    def _window_room(self):
+        """(width, height) in screen px: the largest the inside of the main
+        window can be with all of it, title bar included, clear of the
+        taskbar. None where Tk's own maximum already leaves that room (the
+        Mac's is the screen less the menu bar and the Dock). Called once,
+        before the main window's widgets exist. Default: None."""
+        return None
+
     def _ui_scale(self):
         """Screen px per design px: the theme's scale, which also scales
         the fullscreen bar's width cap. Default 1.0."""

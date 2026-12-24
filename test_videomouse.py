@@ -28,6 +28,7 @@ No config: the app object is built from its film-window parts only, so
 nothing here can load a film or save ~/.streamsync.json.
 """
 
+import collections
 import ctypes
 import os
 import queue
@@ -224,7 +225,10 @@ def make_app(root, platform):
             self.fullscreen = False
             self._swapped = self._was_fullscreen = False
             self._closing = self._exit_hard = False
-            self._sync_state, self._synced_at = "none", None
+            self._sync_state, self._synced_at, self._sync_at = "none", None, None
+            self._lock, self._lock_after = collections.deque(maxlen=3), 0.0
+            self._status_syncs, self._status_until = False, None
+            self._ago_shown = None
             self._film_length, self._pos = None, (None, None)
             self._settings = self._party = self._update_dialog = None
             self.mute_var = tk.BooleanVar(root, value=True)
@@ -258,7 +262,8 @@ def make_app(root, platform):
                 player=self.embedded, busy=False, video_path="film.mkv",
                 external=types.SimpleNamespace(fullscreen_toggle=lambda: None),
                 sync=run("sync"), resync=run("resync"), nudge=nudge,
-                use_external=use_external, use_embedded=use_embedded)
+                use_external=use_external, use_embedded=use_embedded,
+                session_running=lambda: False)
             self.fs_calls, self.pauses, self.popups = fs_calls, 0, []
             self.fg = fg
             self._build_video_window()
@@ -656,7 +661,8 @@ def fs_bar(root, a):
         pump(root)
         assert a.syncs[-1] == want, a.syncs
         assert resync.cget("state") == full.cget("state") == "disabled"
-        assert a.sync_btn.cget("state") == "disabled"
+        assert a.resync_btn.cget("state") == "disabled"
+        assert a.sync_btn.cget("state") == "normal"      # it is Stop meanwhile
         assert btn.cget("text") == "Resyncing..."
         a._set_status("Listening to the stream (12 s)...")
         assert a._fs_status.cget("text") == \
@@ -1153,7 +1159,7 @@ def sync_args(root):
 
     from ui import shell, widgets
 
-    calls = []
+    calls, stop = [], []
 
     def rec(kind):
         return lambda hint, mute=True: calls.append((kind, hint, mute)) or True
@@ -1168,7 +1174,8 @@ def sync_args(root):
         _fs_resync=widgets.FlatButton(root, "Resync here"),
         _fs_full=widgets.FlatButton(root, "Resync (full)"),
         _ready=lambda: True, _sync_state="none",
-        _show_sync_state=lambda *a: "")
+        _show_sync_state=lambda *a: "", _show_stop=stop.append,
+        _drop_lock=lambda: None)
     s._set_busy = lambda on: shell.Shell._set_busy(s, on)
     for kw in ({}, {"resync": True}, {"whole": True}):
         assert shell.Shell._sync(s, **kw) is True
@@ -1177,9 +1184,11 @@ def sync_args(root):
                      ("resync", "1:05:00", False),
                      ("sync", "", False)], calls
     # a started sync locks every button that starts one, the fullscreen
-    # bar's included; while one runs, another starts nothing
-    for b in (s.sync_btn, s.resync_btn, s._fs_resync, s._fs_full):
+    # bar's included - but the main one, which is Stop meanwhile; while
+    # one runs, another starts nothing
+    for b in (s.resync_btn, s._fs_resync, s._fs_full):
         assert b.cget("state") == "disabled", b.cget("text")
+    assert s.sync_btn.cget("state") == "normal" and stop == [True] * 3, stop
     s.ctl.busy = True
     assert shell.Shell._sync(s) is False and len(calls) == 3, calls
     print("resync (full) searches the whole film even with a hint set; "
@@ -1306,7 +1315,7 @@ def overlays_per_fullscreen(root, a):
     film. What the app had told the old bar carries over. Windows keeps
     the one bar."""
     old_bar = a.fs_bar
-    a._fs_status.config(text="Synced (test)")
+    a._fs_say("Synced (test)")
     for b in (a._fs_resync, a._fs_full):
         b.config(state="disabled")
     a._fs_hold = True
@@ -1332,7 +1341,7 @@ def overlays_per_fullscreen(root, a):
         a._fs_hold = False
         for b in (a._fs_resync, a._fs_full):
             b.config(state="normal")
-        a._fs_status.config(text="")
+        a._fs_say("")
         a._set_fullscreen(False)
         pump(root, 0.2)
     if a.OVERLAYS_PER_FULLSCREEN:

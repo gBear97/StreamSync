@@ -44,6 +44,7 @@ def _load_windowctl_with_fake_win32():
         "styles": {},
         "zoomed": {},
         "iconic": {},
+        "exstyles": {},
         "visible": {},
         "cloaked": {},
         "titles": {},
@@ -55,6 +56,8 @@ def _load_windowctl_with_fake_win32():
         "screen_ok": True,
         "show_calls": [],
         "pos_calls": [],
+        "behind": [],
+        "dpi": 144,
         "placement_set": [],
         "enum_hwnds": [],
     }
@@ -100,14 +103,36 @@ def _load_windowctl_with_fake_win32():
         rc.left, rc.top, rc.right, rc.bottom = x, y, x + w, y + h
         return 1
 
-    def _set_window_pos(hwnd, _after, x, y, w, h, flags):
+    def _set_window_pos(hwnd, after, x, y, w, h, flags):
         state["pos_calls"].append((hwnd, x, y, w, h, flags))
+        if after and not flags & 0x0004:  # SWP_NOZORDER
+            state["behind"].append((hwnd, after, flags))
+            order = state["enum_hwnds"]      # front to back, as EnumWindows has it
+            order.remove(hwnd)
+            order.insert(order.index(after) + 1, hwnd)
         if not (flags & 0x0003):  # neither NOSIZE nor NOMOVE
             state["rects"][hwnd] = (x, y, w, h)
         return 1
 
-    def _get_style(hwnd, _idx):
+    def _to_top(hwnd):
+        order = state["enum_hwnds"]
+        if hwnd in order:
+            order.remove(hwnd)
+            order.insert(0, hwnd)
+        return 1
+
+    def _get_style(hwnd, idx):
+        if idx == -20:  # GWL_EXSTYLE
+            return state["exstyles"].get(hwnd, 0)
         return state["styles"].get(hwnd, 0x14CF0000)
+
+    def _grow_by_frame(rc_ptr, _style, _menu, _ex, dpi=96):
+        # Windows' own numbers at 100% and 150%, for a fixed-size window
+        side, top, bottom = {96: (8, 31, 8), 144: (11, 45, 11)}[dpi]
+        rc = _ptr_obj(rc_ptr)
+        rc.left, rc.top = rc.left - side, rc.top - top
+        rc.right, rc.bottom = rc.right + side, rc.bottom + bottom
+        return 1
 
     def _set_style(hwnd, _idx, val):
         old = state["styles"].get(hwnd, 0)
@@ -188,6 +213,9 @@ def _load_windowctl_with_fake_win32():
         "GetClientRect": _get_client_rect,
         "ClientToScreen": _client_to_screen,
         "GetWindowRect": _get_window_rect,
+        "GetDpiForWindow": lambda h: state["dpi"],
+        "AdjustWindowRectExForDpi": _grow_by_frame,
+        "AdjustWindowRectEx": _grow_by_frame,
         "SetWindowPos": _set_window_pos,
         "IsIconic": lambda h: int(bool(state["iconic"].get(h))),
         "IsZoomed": lambda h: int(bool(state["zoomed"].get(h))),
@@ -198,7 +226,7 @@ def _load_windowctl_with_fake_win32():
         "GetWindowTextLengthW": _get_text_len,
         "GetWindowTextW": _get_text,
         "IsWindow": lambda h: int(h in state["titles"] or h in state["rects"]),
-        "BringWindowToTop": lambda h: 1,
+        "BringWindowToTop": _to_top,
         "SetForegroundWindow": lambda h: 1,
         "GetWindowThreadProcessId": lambda h, pid_ptr: (
             setattr(_ptr_obj(pid_ptr), "value", state.get("pids", {}).get(h, 0)), 0)[1],
@@ -327,10 +355,76 @@ def run_mocked_unit_tests():
 
         # 5. find_stream_window() requires preferred_hwnd to be valid AND visible
         stream_window_fallback(wctl)
+
+        # 6. the room a window has beside the taskbar (40 px here), and the
+        # move that brings one clear of it
+        h_main = 0x300
+        assert wctl.work_area(h_main) == (0, 0, 1920, 1040), wctl.work_area(h_main)
+        assert wctl.room_inside(h_main) == (1920 - 22, 1040 - 56), wctl.room_inside(h_main)
+        st["dpi"] = 0                    # Windows would not say: the plain call
+        assert wctl.room_inside(h_main) == (1920 - 16, 1040 - 39), wctl.room_inside(h_main)
+        for rect, want in (((100, 100, 800, 600), None), ((100, 100, 800, 940), None),
+                           ((100, 101, 800, 940), (100, 100)), ((78, 78, 862, 1052), (78, 0)),
+                           ((1500, -20, 800, 600), (1120, 0))):
+            st["rects"][h_main] = rect
+            assert wctl.into_work_area(h_main) == want, (rect, wctl.into_work_area(h_main))
+        st["mon_ok"] = False
+        assert (wctl.work_area(h_main), wctl.room_inside(h_main),
+                wctl.into_work_area(h_main)) == (None, None, None)
+        st["mon_ok"] = True
+
+        # 7. a window that was up goes back behind the ones in front of it
+        film, chat, browser, under, tool = 0x401, 0x402, 0x403, 0x404, 0x405
+        order = [tool, film, chat, browser, under]
+        st["titles"] = {h: hex(h) for h in order}
+        st["visible"] = {h: True for h in order}
+        st["cloaked"], st["iconic"] = {}, {}
+        st["exstyles"] = {tool: wctl.WS_EX_TOPMOST}
+        st["enum_hwnds"] = order
+        assert wctl.windows_above(browser) == [film, chat], \
+            "an always-on-top window counts as in front: behind it is among them"
+        assert wctl.windows_above(film) == [] and wctl.windows_above(0x999) == []
+
+        def pause_and_resume(order, meanwhile=lambda: None):
+            """The swap over a z-order: the film hidden, the browser raised,
+            then the film shown again - on top, as Tk's deiconify puts it -
+            and the browser put back. Returns the order it leaves."""
+            st["enum_hwnds"] = list(order)
+            st["visible"], st["iconic"] = {h: True for h in order}, {}
+            above = wctl.windows_above(browser)
+            st["visible"][film] = False
+            wctl.restore(browser)
+            assert st["enum_hwnds"][0] == browser
+            meanwhile()
+            st["visible"][film] = True
+            _raise = wctl._BringWindowToTop
+            _raise(film)
+            st["behind"].clear()
+            wctl.put_behind(browser, above)
+            assert [f for _, _, f in st["behind"]] in ([], [
+                wctl.SWP_NOMOVE | wctl.SWP_NOSIZE | wctl.SWP_NOACTIVATE]), st["behind"]
+            return st["enum_hwnds"]
+
+        # the main window in front, as just after a press of Sync: with the
+        # film raised over it, the browser has to go behind the main window
+        # (chat plays its part here), not behind the film
+        for order, want in (([chat, film, browser, under], [film, chat, browser, under]),
+                            ([film, chat, browser, under], [film, chat, browser, under]),
+                            ([chat, browser, film, under], [film, chat, browser, under]),
+                            ([browser, chat, film, under], [film, browser, chat, under])):
+            got = pause_and_resume(order)
+            assert got == want, ([hex(h) for h in order], [hex(h) for h in got])
+        # minimized or closed meanwhile: behind what is left
+        assert pause_and_resume([film, chat, browser, under],
+                                lambda: st["iconic"].update({chat: True}))[:2] == [film, browser]
+        assert pause_and_resume([chat, browser, film, under],
+                                lambda: st["visible"].update({chat: False}))[:2] == [film, browser]
+        assert st["behind"] == [], "with none of them left it was moved all the same"
     finally:
         _restore_fake_win32(saved)
     print("windowctl mocked unit tests: restore, borderless_fullscreen/WS_MAXIMIZE, "
-          "return codes, DWM cloaking, visible preferred_hwnd OK")
+          "return codes, DWM cloaking, visible preferred_hwnd, room beside the taskbar, "
+          "a window put back behind others OK")
 
 
 def stream_window_fallback(windowctl):
@@ -497,6 +591,53 @@ def film_placement(windowctl):
         root.destroy()
 
 
+def browser_behind(windowctl):
+    """The stream swap's z-order on real windows, whichever of the three was
+    in front before the pause: the browser comes back behind the main
+    window and the film, though the film is over the main window by then."""
+    import tkinter as tk
+
+    root = tk.Tk()
+    try:
+        wins = {"main": root, "film": tk.Toplevel(root), "browser": tk.Toplevel(root)}
+        for n, (name, w) in enumerate(wins.items()):
+            w.title(f"SwapOrderTest-9271 {name}")
+            w.geometry(f"320x200+{140 + 30 * n}+{140 + 30 * n}")
+
+        def settle():
+            for _ in range(4):
+                root.update()
+                time.sleep(0.03)
+        settle()
+        hwnds = {int(w.frame(), 16): name for name, w in wins.items()}
+        browser = next(h for h, name in hwnds.items() if name == "browser")
+
+        def order():
+            return [hwnds[h] for h, _title in windowctl.all_windows() if h in hwnds]
+
+        for before, want in ((["main", "film", "browser"], ["film", "main", "browser"]),
+                             (["film", "main", "browser"], ["film", "main", "browser"]),
+                             (["main", "browser", "film"], ["film", "main", "browser"])):
+            for name in reversed(before):
+                wins[name].lift()
+                settle()
+            assert order() == before, (before, order())
+            above = windowctl.windows_above(browser)
+            wins["film"].withdraw()
+            windowctl.restore(browser)
+            settle()
+            assert order()[0] == "browser", order()
+            wins["film"].deiconify()
+            settle()
+            windowctl.put_behind(browser, above)
+            settle()
+            assert order() == want, (before, order())
+    finally:
+        root.destroy()
+    print("swap order: a browser that was up goes back behind the film and the main "
+          "window, whichever of those was in front")
+
+
 def snap_right(windowctl, root, hwnd):
     u32 = ctypes.windll.user32
     u32.SetForegroundWindow(hwnd)
@@ -541,6 +682,7 @@ def main():
 
     stream_window_fallback(windowctl)
     film_placement(windowctl)
+    browser_behind(windowctl)
 
     tmp = tempfile.mkdtemp(prefix="winctl-test-")
     shown = os.path.join(tmp, "shown")

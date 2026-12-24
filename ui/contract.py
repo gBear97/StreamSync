@@ -72,19 +72,31 @@ CONTRACT = {
         "_choose_file": "(); the file dialog. For the built-in player _show_video_window() runs "
                         "before ctl.load_file; a VLCError shows an error and changes nothing. "
                         "Then _film_loaded(path), the status line and a save",
-        "_film_loaded": "(path); a film is in: _film_length None, _sync_state 'none', _show_film "
+        "_film_loaded": "(path); a film is in: another film than the last clears the hint; "
+                        "_film_length None, _sync_state 'none', _show_film "
                         "and _show_main_state, then _party.refresh() if the dialog is "
                         "open; a thread probes the length and posts "
                         "('film_info', path, seconds)",
         "_on_film_info": "(path, seconds); queue: ignores a stale path, else sets _film_length "
                          "and calls _show_film",
-        "_apply_player_choice": "(); Settings changed player_var: switch players; a failed "
-                                "switch resets player_var",
+        "_player_kept": "() -> str; why the player cannot be changed now - a sync or a party "
+                        "is using it - or ''",
+        "_apply_player_choice": "(); Settings changed player_var: switch players, and the "
+                                "sync-state row back to 'none'; refused (_player_kept, said "
+                                "in Settings and the status line) or failed, player_var is "
+                                "reset",
         # syncing
         "_ready": "() -> bool; False, after saying 'Open a film first.', when there is no film",
         "_sync": "(resync=False, whole=False) -> bool; True only if a sync started",
+        "_sync_pressed": "(); the main window's Sync button: _sync, or while one runs "
+                         "ctl.stop_sync() and the button disabled until busy_off",
         "_resync": "() -> bool; self._sync(resync=True)",
-        "_set_busy": "(on); the state of sync_btn, resync_btn, _fs_resync and _fs_full; on also "
+        "_set_hint": "(text); where a sync starts searching ('' for the whole film): hint_var, "
+                     "_show_hint, Settings' field if open, and a save; called by Settings, "
+                     "by Clear, for another film and after a sync that found the stream",
+        "_clear_hint": "(); the main window's Clear, beside Sync",
+        "_set_busy": "(on); the state of resync_btn, _fs_resync and _fs_full, and whether "
+                     "sync_btn says Stop (_show_stop); on also "
                      "sets _sync_state 'syncing' and shows it",
         "_on_busy_off": "(); queue: _set_busy(False), _fs_sync_done(), then 'failed' if the "
                         "state is still 'syncing'",
@@ -95,11 +107,17 @@ CONTRACT = {
         "_on_watch_rule": "(_event=None); Settings changed watch_rule_var (how soon it "
                           "pauses): ctl.set_watch_rule, and a save",
         "_on_watch": "(key, text); queue: the watcher's state changed: text goes on the "
-                     "line under the switch (_show_watch_line)",
+                     "line under the switch (_show_watch_line); a paused film is no longer "
+                     "shown as held in step",
+        "_on_lock": "(info); queue: how exactly the engine holds the film in step ({error: s, "
+                    "at: perf_counter then, locked}): on the sync-state row (_show_lock) while "
+                    "that is news, LOCK_FRESH s at most; held in step ends a weak, missed, "
+                    "failed or moved state",
         "_on_auto_off": "(text); queue: auto mode gave up: auto_var off as a manual switch-off "
                         "would, then the text as the status",
         "_on_synced": "(info); queue: a sync result {match, at, trusted, applied, source} for "
-                      "the sync-state row, the status line and the bar",
+                      "the sync-state row, the status line and the bar; a trusted one clears "
+                      "the engine's older lines; an auto check's is ignored while a sync runs",
         # picture timing: the film on the stream's sound or its picture
         "_on_line_up": "(); Settings changed line_up_var: ctl.set_line_up (the film moves now), "
                        "a save, then _show_picture_lines()",
@@ -179,14 +197,17 @@ CONTRACT = {
                            "message instead)",
         "_load_sub_file": "(); asks for a subtitle file for the built-in player",
         # plumbing
-        "_set_status": "(text); status_lbl and _fs_status, and _show_status_line(bool(text))",
+        "_set_status": "(text); _show_status_line and _fs_say; the app's own lines and the "
+                       "queue's 'notice', which stay until the next line",
+        "_on_status": "(text); queue: a line from the engine, about syncing: _set_status, and "
+                      "a later good match clears it",
         "_poll_queue": "(); every 80 ms: dispatches the queue through HANDLERS, then "
                        "_settle_fullscreen(); stops once the app is closing",
         "_tick_time": "(); every 700 ms: the position to _show_position, then _tick_status()",
-        "_tick_status": "(); the ago label, a session that ended by itself, the film link and "
-                        "the subtitle label",
-        "_save_config": "(); hint, player, swap, stream_window and check_updates, through "
-                        "ctl.save_config",
+        "_tick_status": "(); a passing note's end, a lock grown old, the ago label, a session "
+                        "that ended by itself, the film link and the subtitle label",
+        "_save_config": "(); hint, auto, player, swap, stream_window and check_updates, "
+                        "through ctl.save_config",
         "_load_config": "(); restores the film (its window shown first) and the shell's "
                         "settings, reading 1.x's OLD_STREAM_KEY once",
         "_on_close": "(); once: _closing, _close_platform(), _cancel_update(), _save_config(), "
@@ -207,6 +228,10 @@ CONTRACT = {
         "_show_sync_state": "(state, at=None) -> str; the sync-state row for none, syncing, "
                             "synced, weak, missed, failed or moved (at: the stream position "
                             "matched); returns the headline as plain text",
+        "_show_lock": "(ms); the sync-state row while the film is held in step: within ms",
+        "_show_stop": "(on); sync_btn says Stop, or what a sync will do",
+        "_show_hint": "(text); sync_btn says where it starts searching, with hint_btn (Clear) "
+                      "beside it; '' is the plain button",
         "_show_ago": "(text); the sync-state row's 'N s ago' ('' for none)",
         "_show_auto_sub": "(); the line under 'Keep in sync automatically', from interval_var",
         "_show_watch_line": "(text); the line under 'Pause with the stream': what the watcher "
@@ -221,7 +246,8 @@ CONTRACT = {
         "_show_party_live": "(on); the live dot on the Watch party button",
         "_show_listen": "(label); FirstRun's 'Listening to: ...' line, label as _device_label "
                         "gives it",
-        "_show_status_line": "(visible); shows or hides status_lbl's line on FirstRun; on Main it "
+        "_show_status_line": "(text); status_lbl's line, shortened to two lines if it is longer "
+                             "(_status_text keeps it whole); '' hides it on FirstRun; on Main it "
                              "keeps its two lines either way, so nothing under it moves",
     },
     "ui/video.py": {
@@ -240,6 +266,8 @@ CONTRACT = {
                                "it settles): the film takes the keyboard where the platform "
                                "asks, and the bar shows",
         "_hide_fs_bar": "(hide_pointer=False); hides the bar, and the pointer with it if asked",
+        "_fs_say": "(text); the bar's status, shortened to the two lines it has room for "
+                   "(_fs_said keeps it whole)",
         "_fs_sync_done": "(); a sync finished: the bar's resync buttons back as they were, its "
                          "hold released",
         "_step_volume": "(step); the built-in player's volume by step (0-125, never unmuting), "
@@ -288,8 +316,13 @@ CONTRACT = {
         "SettingsDialog.set_picture_lines": "(stream_text, film_text, measuring=False); the "
                                             "Picture section's two lines, and Measure "
                                             "disabled while a timing runs",
+        "SettingsDialog.set_player_note": "(text); why the player was not changed, under the "
+                                          "choice of it ('' for nothing)",
+        "SettingsDialog.hint_changed": "(was, now); the app changed the hint: a field still "
+                                       "showing the old one follows",
         "SettingsDialog.apply": "() -> bool; validates and applies the fields; False keeps the "
                                 "dialog open on the field in error",
+        "SettingsDialog.dismiss": "(); Esc and the close box: applies what is valid and closes",
         "SettingsDialog.close": "(); releases the grab, destroys the window, app._settings = "
                                 "None",
         "WatchPartyDialog": "class; the Watch party window",
@@ -335,14 +368,16 @@ STATE = {
     "ui/shell.py": (
         "root", "q", "ctl", "embedded", "fullscreen", "_swapped", "_was_fullscreen",
         "_closing", "_exit_hard", "stream_window", "_stream_choices", "_device_items",
-        "_sync_state", "_synced_at", "_party_live", "_session_text", "_party_code",
+        "_sync_state", "_synced_at", "_sync_at", "_lock", "_party_live", "_session_text",
+        "_party_code",
         "_film_length", "_pos", "_settings", "_party", "_update_dialog",
         "player_var", "mute_var", "auto_var", "watch_var", "watch_rule_var", "interval_var",
         "swap_var",
         "device_var", "stream_var", "hint_var", "check_updates_var", "line_up_var",
     ),
     "ui/mainwin.py": (
-        "file_lbl", "status_lbl", "sync_btn", "resync_btn", "offset_lbl", "timeline",
+        "file_lbl", "status_lbl", "_status_text", "sync_btn", "hint_btn", "resync_btn",
+        "offset_lbl", "timeline",
         "play_btn", "mute_btn", "subs_btn", "party_btn", "film_link",
     ),
     "ui/video.py": (
@@ -351,7 +386,7 @@ STATE = {
         "_fs_hook", "_fs_hwnd", "_fs_up", "_fs_after", "_fs_xy", "_fs_moved", "_fs_hold",
         "_fs_pos", "_fs_time", "_fs_track", "_fs_len", "_fs_play", "_fs_stop",
         "_fs_frame_back", "_fs_frame_fwd", "_fs_resync", "_fs_full", "_fs_status",
-        "_fs_placed",
+        "_fs_said", "_fs_placed",
     ),
     "ui/update.py": (
         "_update_checking", "_update_checked", "_update_offer", "_update_running",

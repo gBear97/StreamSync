@@ -297,7 +297,7 @@ WATCH_LINES = {   # the line under the main window's switch, per watcher state
     "party": "Off while a watch party runs",
     "heard": "Hearing the film",
     "quiet": "Film is quiet here",
-    "paused": "Stream paused",
+    "paused": "Paused - can't hear the film in the stream",
     "override": "You played it - following again once it hears the film",
     "byhand": "Film paused",
     "noaudio": "Can't hear this computer's sound",
