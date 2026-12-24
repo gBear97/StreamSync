@@ -43,6 +43,7 @@ SYNC_STATES = {
     "weak": ("WARN", "Weak match", " - first guess at {at}"),
     "missed": ("ERROR", "No match", " - the film was not moved"),
     "failed": ("ERROR", "Sync failed", ""),
+    "stopped": ("FAINT", "Sync stopped", " - the film was not moved"),
     "moved": ("FAINT", "Moved by hand", " - Resync to line up again"),
 }
 # Only a match that moved the film has a time worth counting from.

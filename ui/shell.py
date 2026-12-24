@@ -361,6 +361,7 @@ class Shell(adapter.PlatformAdapter):
         if self.ctl.busy:
             if self.ctl.stop_sync():
                 self.sync_btn.config(state="disabled")
+                self._set_sync_state("stopped")     # not "failed", by busy_off
         else:
             self._sync()
 
@@ -473,7 +474,7 @@ class Shell(adapter.PlatformAdapter):
             return
         self._lock.append((info["at"], abs(error)))
         was = self._sync_state
-        if was in ("missed", "failed", "moved"):
+        if was in ("missed", "failed", "stopped", "moved"):
             # A resync that found nothing left the film where it was, in
             # step, and a jump back can land there: the row stayed red over
             # a film that was held. Where the stream was is not known here.

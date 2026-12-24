@@ -2096,6 +2096,9 @@ def sync_can_be_stopped(env, root, app):
         app.q.put(("busy_off",))
         pump(root, 0.2)
         check("...and the button is back", btn(), ("Sync near 1:00:00", "normal"))
+        check("...a sync that was stopped did not fail",
+              app._sync_strong.cget("text") + app._sync_rest.cget("text"),
+              "Sync stopped - the film was not moved")
         app._set_hint("")
         check("...the plain one without a hint", btn(), ("Sync to stream", "normal"))
     finally:
