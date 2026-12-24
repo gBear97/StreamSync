@@ -864,8 +864,12 @@ class _ClosedLoop:
                 if self._line is not None:
                     base = self._desired(now)
                     here = self._here(now)
-                    if not self._working and (here is None or abs(here - base) > self._hold_tol):
+                    if (not self._working and here is not None
+                            and abs(here - base) > self._hold_tol):
                         base = here     # it has slipped off it: from where it is
+                    # (Not known where it is, as for a moment after the PC stood
+                    # still: from the line. The clock's one reading till then
+                    # put such a press 3 ms out, libvlc's own time 70.)
             if base is None:
                 base = self._clk.position(now) if self._clk.count() else self.time()
             if base is not None:

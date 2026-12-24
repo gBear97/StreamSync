@@ -1888,6 +1888,8 @@ def moved_as_a_trim_ends():
         players.PASSES = 1
         for what, d, then in (("there and back", 0.03, [100.05, 100.03]),
                               ("on by 6 ms", 0.05, [100.086])):
+            while p.clock() is None:        # (a nudge is a seek then, not a trim)
+                time.sleep(0.02)
             moves[:], T = then, then[-1]
             p.nudge(d)
             wait_done(p)
@@ -1895,11 +1897,9 @@ def moved_as_a_trim_ends():
             err = off_line(mp, (T, c))
             print(f"the line moved as a trim ended, {what}: off by {err:+.1f} ms")
             assert p._run is None, "still reckoning with no trim running"
-            # (a sync within SAME_LINE of the line being worked toward leaves that
-            # one: where the clock could not be read as the nudge was made, on a
-            # stalled machine, the nudge's own line may be that near T)
             line = p._line[0] - p._line[1] - (T - c)
-            assert abs(err) < 6 and abs(line) <= players.SAME_LINE, (err, 1000 * line)
+            assert not moves, "no trim to move the line in"
+            assert abs(err) < 6 and abs(line) < 1e-6, (err, 1000 * line)
         # and one that hardly moves, while a trim has more to do than a new
         # goal would be trimmed for, is no new start (a viewer's, each second)
         n, now = len(mp.seeks), time.perf_counter()
@@ -1912,7 +1912,7 @@ def moved_as_a_trim_ends():
         players.PASSES, players.HOLD_EVERY = saved[0], 0.2
         mp.hang(0.25)
         time.sleep(0.8)
-        end = time.perf_counter() + 10
+        end = time.perf_counter() + 20      # (7 as a rule, 11 at times)
         while abs(off_line(mp, (T, c))) > 7 or p.settling():
             assert time.perf_counter() < end, off_line(mp, (T, c))
             time.sleep(0.05)
@@ -2032,6 +2032,12 @@ def nudges_at_once():
         assert abs(moved + 0.02) < 1e-6, f"+30 and -50 ms at once moved the line {moved:+.3f} s"
         wait_done(p)
         print(f"nudged +30 and -50 ms at once: off by {off_line(mp, (99.98, c)):+.1f} ms")
+        # one made while the clock cannot be read counts from the line as well
+        p._clk.reset()
+        p.nudge(0.03)
+        moved = p._line[0] - p._line[1] - (100.0 - c)
+        assert abs(moved - 0.01) < 1e-6, f"+30 ms on a line at -20 ms put it at {1000 * moved:+.1f}"
+        wait_done(p)
     finally:
         p._cancel()
         mp.stop()
