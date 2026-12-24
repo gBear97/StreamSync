@@ -1886,7 +1886,11 @@ def moved_as_a_trim_ends():
             err = off_line(mp, (T, c))
             print(f"the line moved as a trim ended, {what}: off by {err:+.1f} ms")
             assert p._run is None, "still reckoning with no trim running"
-            assert abs(err) < 6 and abs(p._line[0] - p._line[1] - (T - c)) < 1e-6, err
+            # (a sync within SAME_LINE of the line being worked toward leaves that
+            # one: where the clock could not be read as the nudge was made, on a
+            # stalled machine, the nudge's own line may be that near T)
+            line = p._line[0] - p._line[1] - (T - c)
+            assert abs(err) < 6 and abs(line) <= players.SAME_LINE, (err, 1000 * line)
         # and one that hardly moves, while a trim has more to do than a new
         # goal would be trimmed for, is no new start (a viewer's, each second)
         n, now = len(mp.seeks), time.perf_counter()
